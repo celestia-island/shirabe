@@ -1,5 +1,6 @@
 [site]
 title = "Shirabe"
+logo = "https://celestia.world/logos/shirabe.webp"
 description = "Lightweight headless browser automation — CDP engine + HTTP debug API"
 
 cname = "shirabe.docs.celestia.world"
