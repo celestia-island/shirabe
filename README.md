@@ -43,7 +43,7 @@ first use), located transparently, and driven through CDP. Pin a different
 backend, ship native libs with your product, route the download through a
 mirror or proxy — all from environment variables.
 
-## Quick Start
+## Quick start
 
 ### CLI
 
@@ -241,10 +241,6 @@ SHIRABE_SKIP_BROWSER_FETCH=1 cargo test --all-features
 ```
 
 
-## License
-
-SySL-1.0 (Synthetic Source License). See [LICENSE](./LICENSE) or the [SySL website](https://sysl.celestia.world).
-
 ## Vision analysis
 
 `browser_analyze_screenshot` asks a vision-capable model to review a
@@ -280,3 +276,7 @@ done
 1. The wrapper runs `shirabe mcp` in a `while true` loop.
 2. If the process exits, it restarts within 0.2 seconds.
 3. To update: `kill $(pgrep -f "shirabe mcp" | head -1)`
+
+## License
+
+SySL-1.0 (Synthetic Source License). See [LICENSE](./LICENSE) or the [SySL website](https://sysl.celestia.world).
