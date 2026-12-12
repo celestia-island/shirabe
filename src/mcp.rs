@@ -60,6 +60,21 @@ impl Server {
         Ok(url)
     }
 
+    /// What the debug API reports the engine is, or None while that server is
+    /// still coming up (or is gone).
+    ///
+    /// Asks /engine, not /info: /info queries the browser for its viewport,
+    /// which counts as activity, so a health check built on it would keep an
+    /// idle browser from ever being recycled.
+    async fn engine_label(&self) -> Option<String> {
+        let report = self.http_get("engine", &[]).await.ok()?;
+        report
+            .get("data")?
+            .get("engine")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
     fn tool_result(text: impl Into<String>) -> CallToolResult {
         CallToolResult::success(vec![ContentBlock::text(text)])
     }
@@ -859,7 +874,8 @@ pub async fn run() -> Result<()> {
 /// SHIRABE_MCP_TOKEN, when set, gates /mcp behind a bearer token. The debug
 /// API has no authentication layer at all, so a token is the only thing
 /// standing between a non-loopback bind and an open browser control
-/// surface; /health stays public because it answers liveness only.
+/// surface; /health stays public: it answers liveness, and says whether a
+/// browser can be had (see health).
 pub async fn run_http(bind: std::net::SocketAddr) -> Result<()> {
     serve_over(prepare().await?, McpTransport::Http(bind)).await
 }
@@ -879,6 +895,9 @@ async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
     // could make its hostname resolve to the engine's port would otherwise be
     // able to drive it. Loopback stays on the list so a node dialing
     // 127.0.0.1 is never refused.
+    // Cloned before the service takes ownership: the health probe asks the
+    // debug API what became of the browser.
+    let probe = server.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
@@ -889,10 +908,11 @@ async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
     );
 
     let app = axum::Router::new()
-        .route("/health", axum::routing::get(|| async { "ok" }))
+        .route("/health", axum::routing::get(health))
         .route("/mcp", axum::routing::any(serve_mcp))
         .with_state(McpState {
             mcp,
+            probe,
             token: std::env::var("SHIRABE_MCP_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
@@ -943,7 +963,43 @@ fn add_host(hosts: &mut Vec<String>, host: &str) {
 #[derive(Clone)]
 struct McpState {
     mcp: McpService,
+    /// Asks the debug API what became of the browser; never wakes it.
+    probe: Server,
     token: Option<String>,
+}
+
+/// Liveness of the face, and what became of the browser.
+///
+/// tools/list answers with no browser at all, so a probe that stops there
+/// calls a dead engine healthy: measured, a container whose webview had
+/// panicked at boot still passed an initialize + tools/list smoke. So the
+/// answer carries the engine: its name while it is up or still coming up, and
+/// "none" once an attempt to start it has failed, which is a 503 — a health
+/// check then reads unhealthy instead of "up because the listener is fine".
+/// An idle engine that was recycled on purpose is not "none" (nothing has
+/// failed), so this never wakes one.
+async fn health(
+    axum::extract::State(state): axum::extract::State<McpState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let (status, body) = match state.probe.engine_label().await {
+        // The debug server has not answered yet: it is still binding, or the
+        // browser is still coming up. Not a failure.
+        None => (
+            axum::http::StatusCode::OK,
+            json!({ "status": "starting", "engine": null }),
+        ),
+        Some(label) if label == "none" => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "engine": "none" }),
+        ),
+        Some(label) => (
+            axum::http::StatusCode::OK,
+            json!({ "status": "ok", "engine": label }),
+        ),
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 async fn serve_mcp(

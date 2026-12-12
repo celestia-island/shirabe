@@ -121,5 +121,25 @@ fn unimplemented_methods_name_themselves() {
             assert!(failure.contains(method), "{failure}");
             assert!(failure.contains("does not implement"), "{failure}");
         }
+        // A capture with a clip or a full-page request is refused rather
+        // than answered with the viewport as if it were the region asked
+        // for; the plain capture is served. MUT:clip-refused -- honour the
+        // parameters with a viewport image and the first assertion fails.
+        for params in [
+            serde_json::json!({ "clip": { "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0, "scale": 1.0 } }),
+            serde_json::json!({ "captureBeyondViewport": true }),
+        ] {
+            let failure = d
+                .command("Page.captureScreenshot", params)
+                .await
+                .expect_err("a clipped or full-page capture must be refused");
+            assert!(
+                failure.contains("Page.captureScreenshot."),
+                "the refusal must name the parameter: {failure}"
+            );
+        }
+        d.command("Page.captureScreenshot", serde_json::json!({}))
+            .await
+            .expect("the plain viewport capture is served");
     });
 }

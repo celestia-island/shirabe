@@ -2800,6 +2800,7 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/info", get(info_handler))
+        .route("/engine", get(engine_handler))
         .route("/ready", get(ready_handler))
         .route("/navigate", post(navigate_handler))
         .route("/back", post(back_handler))
@@ -2848,13 +2849,7 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
             // during the boot must wait for it, not start a second browser.
             let _guard = boot_state.browser_lock.lock().await;
             let handle = spawn_with_guard(&boot_state, false).await;
-            let booted = handle.is_some();
             *boot_state.browser.write().await = handle;
-            // A failed boot is what /info reports as "none"; the label is
-            // read from the shared state on every request.
-            if !booted {
-                boot_state.set_engine_label("none".to_string());
-            }
         });
     }
 
@@ -2893,7 +2888,7 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
         tab_override,
         profile_dir,
     };
-    match tokio::time::timeout(
+    let spawned = match tokio::time::timeout(
         Duration::from_secs(45),
         spawn_browser(
             state.base_url.clone(),
@@ -2922,7 +2917,19 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
                 Some("browser spawn timed out after 45s".to_string());
             None
         }
-    }
+    };
+    // The label follows what happened, on every spawn path (boot, lazy
+    // restart, manual restart): the backend's name after a success, "none"
+    // after a failure. It used to be set by the boot task alone, which left
+    // it "none" for good after a failed boot followed by a successful lazy
+    // restart — and the MCP face's /health reads it to say whether a browser
+    // can be had at all.
+    state.set_engine_label(if spawned.is_some() {
+        active_backend_label()
+    } else {
+        "none".to_string()
+    });
+    spawned
 }
 
 /// Return the live browser, lazily restarting it when it is missing or dead
@@ -3041,6 +3048,24 @@ async fn health_handler(State(state): State<DebugState>) -> impl IntoResponse {
         api_version: DEBUG_API_VERSION.into(),
         uptime_secs: state.uptime_secs(),
     }))
+}
+
+/// `GET /engine` — which page backend this process drives and whether a browser is up,
+/// read from state alone.
+///
+/// Unlike `/info` this sends nothing to the browser. /info asks it for its viewport,
+/// which counts as activity, so a periodic probe built on /info would keep an
+/// idle browser from ever being recycled. A health check polls this instead.
+async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
+    let br = state.browser.read().await.clone();
+    let connected = match br {
+        Some(b) => b.is_connected().await,
+        None => false,
+    };
+    ResponseJson(ApiResponse::ok(serde_json::json!({
+        "engine": state.engine_label(),
+        "connected": connected,
+    })))
 }
 
 async fn info_handler(State(state): State<DebugState>) -> impl IntoResponse {

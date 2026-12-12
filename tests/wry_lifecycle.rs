@@ -239,3 +239,114 @@ async fn closing_a_browser_frees_its_tab_slot_for_good() {
         "the slot came back on its own: {info}"
     );
 }
+
+/// An idle-recycled browser is rebuilt by the next call.
+///
+/// The watchdog recycles on its tick once the idle timeout has passed; the
+/// dispatch loop then marks the browser disconnected, and the next call goes
+/// through ensure_browser and gets a fresh one. Before the loop did that
+/// itself, a timer cleared the flag two seconds later, which made the first
+/// recycle permanent.
+///
+/// MUT:idle-recycle -- stop the loop from clearing connected, or stop the
+/// watchdog from sending Shutdown, and the call after the recycle answers
+/// "browser channel closed", or the browser is never recycled at all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
+    isolate_lease();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Restored when the scope ends however it ends: a test that panicked with
+    // the variable still set recycled every later browser in the binary after
+    // one idle second.
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", value),
+                    None => std::env::remove_var("SHIRABE_IDLE_TIMEOUT_SECS"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("SHIRABE_IDLE_TIMEOUT_SECS"));
+    // SAFETY: set before this test's server starts; the suite runs one test
+    // at a time, and every server of an earlier test read the variable when
+    // it spawned its browser.
+    unsafe { std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", "1") };
+    let port = free_port();
+    serve(port).await;
+    wait_connected(port).await;
+    // Polled through /engine, which reads state alone. (/info asks the browser
+    // for its viewport, which counts as activity: polled through /info, no
+    // browser is ever idle for long.)
+    //
+    // MUT:engine-probe-activity -- let /engine send so much as one command to
+    // the browser and this never sees it recycled.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let info = get(port, "/engine").await;
+        if info["data"]["connected"] == json!(false) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the browser was never recycled: {info}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let again = post(
+        port,
+        "/evaluate",
+        json!({ "expression": "(() => 6 * 7)()" }),
+    )
+    .await;
+    assert_eq!(again["ok"], json!(true), "{again}");
+    assert_eq!(again["data"]["result"], json!(42), "{again}");
+    let info = get(port, "/info").await;
+    assert_eq!(info["data"]["browser_connected"], json!(true), "{info}");
+    assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
+}
+
+/// Calls that land while the browser is still booting wait for it and share
+/// it: the boot holds the same lock ensure_browser takes, so none of them
+/// starts a browser of its own.
+///
+/// MUT:boot-race -- let the boot run without browser_lock, and the calls that
+/// arrive during it each take a tab slot and spawn; past the cap they are
+/// refused outright.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn calls_during_boot_wait_for_one_browser() {
+    isolate_lease();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let port = free_port();
+    // /health answers before the browser is up; the calls below land in
+    // that window.
+    serve(port).await;
+    let mut calls = Vec::new();
+    for _ in 0..5 {
+        calls.push(tokio::spawn(async move {
+            post(
+                port,
+                "/evaluate",
+                json!({ "expression": "(() => 6 * 7)()" }),
+            )
+            .await
+        }));
+    }
+    for call in calls {
+        let answer = call.await.unwrap();
+        assert_eq!(answer["ok"], json!(true), "{answer}");
+        assert_eq!(answer["data"]["result"], json!(42), "{answer}");
+    }
+    wait_connected(port).await;
+    let info = get(port, "/info").await;
+    assert_eq!(
+        info["data"]["tabs_used"],
+        json!(1),
+        "every call must have shared the one browser: {info}"
+    );
+}

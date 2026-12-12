@@ -225,11 +225,14 @@ shirabe mcp --http 0.0.0.0:3908   # stateless streamable HTTP, for a node that d
 `--http` is how a browser inside a container is reached from outside it. The
 face is stateless by design — one JSON answer per POST, no session, no event
 stream — because its caller sends independent requests and keeps no session.
-Set `SHIRABE_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`
-(`GET /health` stays public). The Host check stays on: loopback and the bound
-address are admitted, and `SHIRABE_MCP_ALLOWED_HOSTS` (comma-separated) admits
-further names. A tool reports a refused action as an error naming what the
-backend cannot do; it never reports an action that did not happen.
+Set `SHIRABE_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`.
+`GET /health` stays public, and says what became of the browser: 200 while it
+is up or still coming up, 503 once an attempt to start it has failed, so a
+health check does not call a dead engine healthy. The Host check stays on:
+loopback and the bound address are admitted, and `SHIRABE_MCP_ALLOWED_HOSTS`
+(comma-separated) admits further names. A tool reports a refused action as an
+error naming what the backend cannot do; it never reports an action that did
+not happen.
 
 The server advertises fourteen browser tools — `browser_navigate`,
 `browser_navigate_back`, `browser_navigate_forward`, `browser_snapshot`,

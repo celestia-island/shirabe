@@ -135,20 +135,52 @@ fn body_after_headers(response: &str) -> String {
     out
 }
 
-fn wait_healthy(port: u16) {
+/// Wait until the face answers an MCP request. Deliberately not /health:
+/// where no display exists no browser can ever come up, /health says so with
+/// a 503, and the protocol tests below need only the face.
+fn wait_face(port: u16, token: Option<&str>) {
     let deadline = Instant::now() + Duration::from_secs(90);
+    // The full JSON-RPC envelope, as post() builds it (initialize() alone is
+    // only the params: sent bare, the face answers that the body is not a
+    // JSON-RPC message — which is how that mistake was found).
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize() })
+        .to_string();
+    let mut last = String::from("no answer at all");
     while Instant::now() < deadline {
-        if health(port) == 200 {
-            return;
+        // Not post(): the face has not bound yet on the first polls, and a
+        // refused connection is the expected state, not a failure.
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        if let Some(answer) = exchange(port, &request) {
+            if status_of(&answer) == 200 {
+                return;
+            }
+            last = answer;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("the mcp face never became healthy on :{port}");
+    panic!("the mcp face never answered on :{port}; last answer: {last}");
 }
 
 fn health(port: u16) -> u16 {
+    health_body(port).0
+}
+
+/// /health with its JSON body: (status, body).
+fn health_body(port: u16) -> (u16, Value) {
     const HEALTH: &str = "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-    exchange(port, HEALTH).map(|r| status_of(&r)).unwrap_or(0)
+    match exchange(port, HEALTH) {
+        Some(response) => (
+            status_of(&response),
+            serde_json::from_str(&body_after_headers(&response)).unwrap_or(Value::Null),
+        ),
+        None => (0, Value::Null),
+    }
 }
 
 /// The initialize body the node sends (evernight/src/mcp_tools.rs).
@@ -165,7 +197,7 @@ fn initialize() -> Value {
 #[test]
 fn node_sequence_works_without_sessions() {
     let (_server, port) = Server::start(None);
-    wait_healthy(port);
+    wait_face(port, None);
 
     let (status, init) = post(port, "initialize", initialize(), 1, None);
     assert_eq!(status, 200, "initialize: {init}");
@@ -214,8 +246,12 @@ fn node_sequence_works_without_sessions() {
 #[test]
 fn bearer_gates_mcp_but_not_health() {
     let (_server, port) = Server::start(Some("s3cret"));
-    wait_healthy(port);
-    assert_eq!(health(port), 200, "/health is liveness and stays public");
+    wait_face(port, Some("s3cret"));
+    assert_ne!(
+        health(port),
+        401,
+        "/health stays public, whatever it says about the browser"
+    );
     let (status, _) = post(port, "tools/list", json!({}), 1, None);
     assert_eq!(status, 401, "no credentials must be refused");
     let (status, _) = post(port, "tools/list", json!({}), 1, Some("wrong"));
@@ -235,7 +271,7 @@ fn bearer_gates_mcp_but_not_health() {
 #[test]
 fn an_extra_allowed_host_is_admitted_and_others_are_not() {
     let (_server, port) = Server::start_with(None, Some("engine.internal, 192.0.2.9"));
-    wait_healthy(port);
+    wait_face(port, None);
     let body =
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string();
     let status_as = |host: &str| {
@@ -313,8 +349,14 @@ fn wait_for_page(port: u16) {
 #[ignore = "needs a display; run with xvfb-run"]
 fn a_refused_action_is_an_error_not_a_success() {
     let (_server, port) = Server::start(None);
-    wait_healthy(port);
+    wait_face(port, None);
     wait_for_page(port);
+
+    // With a browser up, /health is 200 and names the engine.
+    let (status, report) = health_body(port);
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["status"], json!("ok"), "{report}");
+    assert_eq!(report["engine"], json!("wry"), "{report}");
 
     let navigated = call(
         port,
@@ -343,4 +385,39 @@ fn a_refused_action_is_an_error_not_a_success() {
         message.contains("does not capture console output"),
         "{console}"
     );
+}
+
+/// /health says when no browser can be had, without being asked for
+/// credentials and without waking anything: with no display the webview
+/// cannot come up at all, and the answer is a 503 naming the engine "none".
+/// A probe that stops at the listener calls such an engine healthy — which is
+/// how a container whose webview had panicked at boot once passed its smoke.
+///
+/// MUT:health-engine -- let /health answer 200 whatever became of the browser
+/// and this never sees the 503.
+#[test]
+fn health_says_so_when_no_browser_can_be_had() {
+    // The premise is that no browser can be had at all. With a display one
+    // can, /health stays 200, and the refusal test below covers that case.
+    if std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+        eprintln!("skipping: a display is available, so a browser can be had");
+        return;
+    }
+    let (_server, port) = Server::start(None);
+    wait_face(port, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, report) = health_body(port);
+        if status == 503 {
+            assert_eq!(report["status"], json!("unavailable"), "{report}");
+            assert_eq!(report["engine"], json!("none"), "{report}");
+            return;
+        }
+        assert!(status == 200, "unexpected health status {status}: {report}");
+        assert!(
+            Instant::now() < deadline,
+            "health never reported the dead engine: {report}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
