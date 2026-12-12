@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -50,8 +50,13 @@ impl Drop for Server {
 fn post(port: u16, method: &str, params: Value, id: u64, token: Option<&str>) -> (u16, Value) {
     let body =
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+    // Deliberately NO Accept header: that is what the evernight node sends
+    // (its reqwest client defaults to */*). An earlier version of this test
+    // sent "Accept: application/json, text/event-stream" and so could not see
+    // the 406 that awaited the node. MUT:accept-shape — restore that header
+    // here and a regression in the server-side normalisation goes invisible.
     let request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         token
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default(),
@@ -127,12 +132,8 @@ fn wait_healthy(port: u16) {
 }
 
 fn health(port: u16) -> u16 {
-    exchange(
-        port,
-        &format!("GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
-    )
-    .map(|r| status_of(&r))
-    .unwrap_or(0)
+    const HEALTH: &str = "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    exchange(port, HEALTH).map(|r| status_of(&r)).unwrap_or(0)
 }
 
 /// The initialize body the node sends (evernight/src/mcp_tools.rs).

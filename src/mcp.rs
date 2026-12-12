@@ -846,17 +846,20 @@ async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
     // NeverSessionManager is rmcp's own "no sessions at all" mode; the
     // stateful_mode/json_response switches alone would still allocate a
     // session store that nothing ever uses.
+    //
+    // The host allow-list stays ON, seeded with the address this face is
+    // actually bound to. Clearing it would switch off rmcp's only defence
+    // against DNS rebinding, and this engine is itself a browser: a page that
+    // could make its hostname resolve to the engine's port would otherwise be
+    // able to drive it. Loopback stays on the list so a node dialing
+    // 127.0.0.1 is never refused.
     let mcp = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_stateful_mode(false)
             .with_json_response(true)
-            // The default host allow-list exists for browser-originated DNS
-            // rebinding; the caller here is a node process on loopback or a
-            // container bridge, so any Host header is accepted rather than
-            // silently refused.
-            .with_allowed_hosts(Vec::<String>::new()),
+            .with_allowed_hosts(allowed_hosts_for(bind)),
     );
 
     let app = axum::Router::new()
@@ -879,6 +882,24 @@ type McpService = rmcp::transport::streamable_http_server::StreamableHttpService
     rmcp::transport::streamable_http_server::session::never::NeverSessionManager,
 >;
 
+/// The Host headers the MCP face answers to: rmcp's defaults (loopback) plus
+/// the IP the face is bound to. A wildcard bind (0.0.0.0 / ::) has no single
+/// address to admit, so only the defaults apply and a caller must reach the
+/// face through one of them or through an explicitly configured host.
+fn allowed_hosts_for(bind: std::net::SocketAddr) -> Vec<String> {
+    use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+
+    let mut hosts = StreamableHttpServerConfig::default().allowed_hosts;
+    let ip = bind.ip();
+    if !ip.is_unspecified() {
+        let ip = ip.to_string();
+        if !hosts.contains(&ip) {
+            hosts.push(ip);
+        }
+    }
+    hosts
+}
+
 #[derive(Clone)]
 struct McpState {
     mcp: McpService,
@@ -888,7 +909,7 @@ struct McpState {
 async fn serve_mcp(
     axum::extract::State(state): axum::extract::State<McpState>,
     headers: axum::http::HeaderMap,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
 ) -> axum::response::Response {
     use tower::ServiceExt as _;
 
@@ -905,6 +926,17 @@ async fn serve_mcp(
                 .unwrap_or_default();
         }
     }
+    // rmcp refuses a POST whose Accept lacks either application/json or
+    // text/event-stream (406 Not Acceptable). A real MCP client sends both,
+    // but the evernight node sends none at all — its reqwest client defaults
+    // to Accept: */* — so without this the node could never complete even an
+    // initialize. The face is stateless JSON by construction (see
+    // serve_http), so answering with application/json regardless of what the
+    // caller asked for is the honest response, not a negotiation.
+    req.headers_mut().insert(
+        axum::http::header::ACCEPT,
+        axum::http::HeaderValue::from_static("application/json, text/event-stream"),
+    );
     match state.mcp.clone().oneshot(req).await {
         // The service answers with tower's boxed body; axum's Response wants
         // its own Body, and the conversion is lossless.

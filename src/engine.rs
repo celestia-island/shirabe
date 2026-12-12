@@ -893,6 +893,21 @@ pub(super) async fn spawn_browser(
         )
         .await;
     }
+    // Selected without the feature: refuse. Falling through would spawn a
+    // Chromium and report success, which is the one outcome a caller who
+    // asked for wry must never get.
+    #[cfg(not(feature = "wry-backend"))]
+    if matches!(
+        crate::backend::Backend::from_env(),
+        crate::backend::Backend::Wry
+    ) {
+        drop(lease);
+        return Err(
+            "SHIRABE_BACKEND=wry was requested but this build has no wry-backend feature; \\
+             rebuild with --features wry-backend"
+                .to_string(),
+        );
+    }
 
     let exe = resolve_executable_blocking().await?;
 
@@ -1428,22 +1443,47 @@ async fn spawn_wry(
     *connected.write().await = true;
     tracing::info!(backend = "wry", "webview ready");
 
-    // Idle watchdog: same shape as the Chromium one, minus the heap probe
-    // (a webview has no per-tab JS heap endpoint here) and minus Page.crash —
-    // the driver is dropped, which takes the webview with it.
+    // Resource-guard watchdog: the same two duties the Chromium one has
+    // (engine.rs, "refreshes the tab-lease heartbeat every 2s"). The lease
+    // entry is evicted as stale after 10 s without a heartbeat, so a wry
+    // browser that never refreshed reported tabs_used:0 while its webview
+    // was alive — and then a sibling could take the slot.
+    let watch_lease = lease.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            watch_lease.refresh();
+        }
+    });
+
+    // Idle watchdog. 0 disables it (the documented meaning), and the expiry
+    // path must clear `connected` before it returns: every tool goes through
+    // ensure_browser, which only rebuilds a browser it sees as disconnected.
+    // Leaving it set made the first idle recycle permanent — /evaluate
+    // answered "Browser channel closed" forever while /info still reported
+    // browser_connected:true.
     let idle_secs: u64 = std::env::var("SHIRABE_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(300);
     let idle_probe = Arc::clone(&last_activity);
     let idle_tx = cmd_tx.clone();
+    let idle_connected = Arc::clone(&connected);
     tokio::spawn(async move {
+        if idle_secs == 0 {
+            return;
+        }
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let idle = idle_probe.lock().await.elapsed();
             if idle >= Duration::from_secs(idle_secs) {
                 tracing::info!(idle_secs, "idle timeout — closing the webview");
                 let _ = idle_tx.send(BrowserCommand::Shutdown).await;
+                // The dispatch loop may be mid-command; give it a moment to
+                // observe Shutdown and exit, then mark it gone either way so a
+                // later request can rebuild.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                *idle_connected.write().await = false;
                 break;
             }
         }
@@ -1454,6 +1494,12 @@ async fn spawn_wry(
         while let Some(cmd) = cmd_rx.recv().await {
             *last_activity.lock().await = Instant::now();
             if matches!(cmd, BrowserCommand::Shutdown) {
+                // Shut the webview down for real before letting the loop
+                // end. wry keeps the webview in a process-wide GTK loop, so
+                // merely dropping the driver leaves it alive — and the next
+                // spawn then handed back the very same page (measured: a
+                // global set before /browser/close was still readable after).
+                let _ = driver.command("Browser.close", json!({})).await;
                 break;
             }
             let c = std::sync::Arc::clone(&driver);
@@ -2771,6 +2817,9 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
     {
         let boot_state = state;
         tokio::spawn(async move {
+            // Hold the same lock ensure_browser takes: a request that lands
+            // during the boot must wait for it, not start a second browser.
+            let _guard = boot_state.browser_lock.lock().await;
             let handle = spawn_with_guard(&boot_state, false).await;
             let booted = handle.is_some();
             *boot_state.browser.write().await = handle;

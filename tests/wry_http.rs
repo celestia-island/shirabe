@@ -73,7 +73,7 @@ async fn debug_api_drives_a_real_webview() {
         let _ = shirabe::start_debug_server(cfg, PORT).await;
     });
 
-    // The HTTP face only comes up once the webview exists; WebKitGTK spawns
+    // The HTTP face binds before the webview exists, but WebKitGTK spawns
     // its processes first, which took up to 31 s on a loaded host.
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {

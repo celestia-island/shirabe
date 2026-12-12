@@ -246,6 +246,17 @@ impl WryDriver {
                 self.navigate(url).await.map(|_| json!({}))
             }
             "Page.captureScreenshot" => {
+                // Only the plain viewport capture is implemented. Honouring a
+                // clip or full-page request with a viewport image would hand
+                // back a different picture than was asked for, so those are
+                // refused by name instead.
+                for unsupported in ["clip", "captureBeyondViewport", "optimizeForSpeed"] {
+                    if params.get(unsupported).is_some_and(|v| !v.is_null()) {
+                        return Err(format!(
+                            "wry backend does not implement Page.captureScreenshot.{unsupported}"
+                        ));
+                    }
+                }
                 let png = self.screenshot().await?;
                 Ok(json!({ "data": png }))
             }
@@ -265,7 +276,14 @@ impl WryDriver {
             // Nothing subscribes at this layer, so accepting them keeps the
             // caller's setup sequence unchanged without pretending an event
             // stream exists.
-            "Page.enable" | "Runtime.enable" | "Browser.close" => Ok(json!({})),
+            "Page.enable" | "Runtime.enable" => Ok(json!({})),
+            // Browser.close really tears the webview down. It used to be a
+            // no-op, so a recycled browser handed the next driver the very
+            // same page (the build flag below made the rebuild a no-op).
+            "Browser.close" => {
+                self.close().await;
+                Ok(json!({}))
+            }
             other => Err(format!("wry backend does not implement {other}")),
         }
     }
@@ -384,6 +402,23 @@ impl WryDriver {
                 "no snapshot within {} ms",
                 DEFAULT_SCREENSHOT_TIMEOUT.as_millis()
             )),
+        }
+    }
+
+    /// Drop the webview on the GTK thread and mark the loop as not built, so
+    /// the next `WryDriver::new` creates a fresh one instead of reusing this.
+    async fn close(&self) {
+        on_main(|| {
+            INSTANCES.with_borrow_mut(|instances| {
+                instances.clear();
+            });
+        });
+        // Let the idle callback run before the caller asks for a rebuild.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Some(Ok(handle)) = LOOP.get() {
+            if let Ok(mut built) = handle.built.lock() {
+                *built = false;
+            }
         }
     }
 
