@@ -49,6 +49,13 @@ void  shirabe_engine_free_pixels(shirabe_engine *eng, unsigned char *buf, size_t
 const char *shirabe_engine_id(void);                              /* "firefox" … */
 ```
 
+> **Status (see the English guide for the full note):** the FFI contract and 
+`CdylibEngine` exist, but the debug server does not route through them yet: 
+nothing constructs a `CdylibEngine`. engine.rs drives Chromium over CDP and, 
+with the `wry-backend` feature, a WebKitGTK webview through the `PageDriver` 
+seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine 
+behind the HTTP API.
+
 이 ABI에 맞춘 수백 줄의 어댑터 코드만으로도 브라우저 코어 전체를 구동하기에
 충분합니다. shirabe가 HTTP를 통해 노출하는 모든 기능은 이 다섯 가지 연산 위에
 구축되어 있습니다.

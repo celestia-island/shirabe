@@ -49,8 +49,26 @@ const char *shirabe_engine_id(void);                              /* "firefox" â
 ```
 
 A few hundred lines of adapter code against this ABI is enough to drive a whole
-browser core; everything shirabe exposes over HTTP is built on these five
-operations.
+browser core.
+
+**Status of this path.** The ABI and `CdylibEngine` are in place, but the debug
+server does not route through them yet: `engine.rs` drives Chromium over CDP and
+(with the `wry-backend` feature) a WebKitGTK webview through the `PageDriver`
+seam, and nothing constructs a `CdylibEngine`. A vendor lib built against this
+contract can be opened and driven as a library today, but selecting
+`SHIRABE_BACKEND=firefox` or `servo` does not yet put that engine behind the
+HTTP API. Wiring the FFI engine into the same seam is the remaining step.
+
+## The seam a second backend actually plugs into
+
+Every command the HTTP API serves talks to the page through two operations,
+`command(method, params)` and `evaluate(js)`, behind the `PageDriver` enum. A
+new backend implements those two and nothing above it changes. The wry
+backend (`SHIRABE_BACKEND=wry`, feature `wry-backend`) is the working example: it
+answers as a CDP facade, so the page-level JavaScript in `engine.rs` stays one
+implementation. It is in-process rather than a `dlopen`ed lib because wry is an
+ordinary crate dependency; the FFI contract above remains the model for cores
+that cannot be one.
 
 ## Where the lib comes from
 
