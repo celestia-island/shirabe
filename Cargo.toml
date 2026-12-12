@@ -30,6 +30,10 @@ auto-fetch = []
 runtime-fetch = ["dep:sha2", "dep:zip"]
 # Firefox / Servo backends via the FFI engine contract (dlopen a vendor lib).
 foreign-engine = ["dep:libloading"]
+# WebKitGTK (wry) page backend: drives a tauri/wry webview in-process
+# instead of spawning a Chromium. Linux-only (window + display required, no
+# offscreen backend exists); the CDP backends stay the default.
+wry-backend = ["dep:wry", "dep:tao", "dep:gtk", "dep:glib", "dep:webkit2gtk", "dep:cairo-rs", "dep:javascriptcore-rs"]
 # Standalone MCP (Model Context Protocol) server. Hosts the debug HTTP API
 # in-process on an ephemeral port and exposes the browser tools over stdio.
 mcp = ["dep:rmcp", "dep:schemars", "dep:toml", "tokio/io-std"]
@@ -49,6 +53,17 @@ futures-util = "^0.3"
 libloading = { version = "^0.9", optional = true }
 # reqwest: needed by engine.rs for devtools polling (always) + browser download (optional)
 reqwest = { version = "^0.13", features = ["json", "blocking", "rustls-no-provider"], default-features = false }
+# WebKitGTK backend: pinned to the versions chest's tauri 2.13 already locks
+# (wry 0.58 / tao 0.38 / gtk 0.19 / webkit2gtk 3.1), so the family builds one
+# webview stack, not two.
+wry = { version = "^0.58", optional = true }
+tao = { version = "^0.38", optional = true }
+gtk = { version = "^0.19", optional = true }
+glib = { version = "^0.22", optional = true }
+webkit2gtk = { version = "^3", optional = true }
+cairo-rs = { version = "^0.22", features = ["png"], optional = true }
+javascriptcore-rs = { version = "^2", optional = true }
+
 # MCP (optional, for standalone MCP server)
 rmcp = { version = "^2", optional = true, features = ["server", "transport-io", "macros", "schemars"] }
 rustls = { version = "^0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

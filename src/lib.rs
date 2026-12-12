@@ -41,6 +41,8 @@ pub mod mcp;
 pub mod resolver;
 #[cfg(feature = "mcp")]
 pub mod vision;
+#[cfg(feature = "wry-backend")]
+pub mod wry_backend;
 
 pub use backend::{
     Backend, resolve as resolve_backend, resolve_executable as resolve_backend_executable,
