@@ -24,10 +24,17 @@ enum Command {
         #[arg(long)]
         proxy: Option<String>,
     },
-    /// Run the MCP (Model Context Protocol) server on stdio. Hosts the headless
-    /// browser in-process and exposes its automation tools to AI assistants.
+    /// Run the MCP (Model Context Protocol) server. Hosts the headless browser
+    /// in-process and exposes its automation tools over stdio by default, or
+    /// over stateless streamable HTTP with --http (for a node that dials the
+    /// engine where stdio cannot reach, e.g. across a container boundary).
     #[cfg(feature = "mcp")]
-    Mcp,
+    Mcp {
+        /// Serve streamable HTTP on this address instead of stdio
+        /// (e.g. 0.0.0.0:3908). Set SHIRABE_MCP_TOKEN to require a bearer.
+        #[arg(long, value_name = "ADDR")]
+        http: Option<std::net::SocketAddr>,
+    },
 }
 
 #[tokio::main]
@@ -56,14 +63,15 @@ async fn main() -> anyhow::Result<()> {
             shirabe::start_debug_server(cfg, port).await?;
         }
         #[cfg(feature = "mcp")]
-        Some(Command::Mcp) => {
-            shirabe::mcp::run().await?;
-        }
+        Some(Command::Mcp { http }) => match http {
+            Some(bind) => shirabe::mcp::run_http(bind).await?,
+            None => shirabe::mcp::run().await?,
+        },
         None => {
             #[cfg(feature = "mcp")]
             {
                 eprintln!("Usage: shirabe debug --port 3001 [--proxy http://localhost:7890]");
-                eprintln!("       shirabe mcp");
+                eprintln!("       shirabe mcp [--http 0.0.0.0:3908]");
             }
             #[cfg(not(feature = "mcp"))]
             {

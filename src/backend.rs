@@ -234,10 +234,9 @@ fn system_candidates(backend: Backend) -> Vec<PathBuf> {
         ],
         Backend::Chromium => &["chromium", "chromium-browser"],
         Backend::Edge => &["microsoft-edge", "microsoft-edge-stable"],
-        // Nothing to look for: the wry backend has no browser executable.
-        Backend::Firefox | Backend::Servo | Backend::Wry | Backend::Auto => &[],
         // Foreign backends reach this fn only defensively; return nothing.
-        Backend::Firefox | Backend::Servo => &[],
+        // The wry backend belongs here too: it has no browser executable.
+        Backend::Firefox | Backend::Servo | Backend::Wry => &[],
         Backend::Auto => &[
             "google-chrome",
             "google-chrome-stable",

@@ -2644,8 +2644,21 @@ struct DebugState {
     spawn_error: Arc<RwLock<Option<String>>>,
     /// Serialises spawn/close/restart so a lazy restart can't race a manual one.
     browser_lock: Arc<tokio::sync::Mutex<()>>,
-    browser_engine: String,
+    /// Shared, not cloned per handle: the browser boots in a background task
+    /// that reports "none" on failure, and every clone of the state (the
+    /// router's included) must see that write.
+    browser_engine: Arc<std::sync::RwLock<String>>,
     proxy: Option<String>,
+}
+
+impl DebugState {
+    fn engine_label(&self) -> String {
+        self.browser_engine.read().unwrap().clone()
+    }
+
+    fn set_engine_label(&self, label: String) {
+        *self.browser_engine.write().unwrap() = label;
+    }
 }
 
 impl DebugState {
@@ -2686,7 +2699,7 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
     let network = Arc::new(RwLock::new(HashMap::new()));
     let websockets = Arc::new(RwLock::new(HashMap::new()));
 
-    let mut state = DebugState {
+    let state = DebugState {
         dist_dir: cfg.dist_dir.clone(),
         package_name: cfg.package_name.clone(),
         dev_port,
@@ -2700,22 +2713,15 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
         browser: Arc::new(RwLock::new(None)),
         spawn_error: Arc::new(RwLock::new(None)),
         browser_lock: Arc::new(tokio::sync::Mutex::new(())),
-        browser_engine: String::new(),
+        browser_engine: Arc::new(std::sync::RwLock::new(String::new())),
         proxy: cfg.proxy.clone(),
         start_time: Instant::now(),
     };
 
-    // Boot the browser eagerly (subject to the tab cap); a failure is
-    // recorded and later retried lazily by ensure_browser.
     // Report the backend that will actually be used, not a fixed name: the
     // wry backend is selected through SHIRABE_BACKEND just like the CDP ones.
-    state.browser_engine = active_backend_label();
-    tracing::info!(backend = %state.browser_engine, "Debug browser engine selected");
-    let handle = spawn_with_guard(&state, false).await;
-    *state.browser.write().await = handle;
-    if state.browser.read().await.is_none() {
-        state.browser_engine = "none".into();
-    }
+    state.set_engine_label(active_backend_label());
+    tracing::info!(backend = %state.engine_label(), "Debug browser engine selected");
 
     let addr = SocketAddr::from(([127, 0, 0, 1], debug_port));
     let app = Router::new()
@@ -2754,7 +2760,27 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
-        .with_state(state);
+        .with_state(state.clone());
+
+    // Boot the browser in the background, after the API is bound. Bringing a
+    // browser up can take tens of seconds (WebKitGTK spawns its processes
+    // first; a first run may even download a Chromium), and a caller's health
+    // probe gives up long before that — so the API has to answer while the
+    // browser is still on its way. A failed boot is recorded here and
+    // retried lazily by ensure_browser, which every tool already goes through.
+    {
+        let boot_state = state;
+        tokio::spawn(async move {
+            let handle = spawn_with_guard(&boot_state, false).await;
+            let booted = handle.is_some();
+            *boot_state.browser.write().await = handle;
+            // A failed boot is what /info reports as "none"; the label is
+            // read from the shared state on every request.
+            if !booted {
+                boot_state.set_engine_label("none".to_string());
+            }
+        });
+    }
 
     tracing::info!(
         "Debug API v{} listening on http://localhost:{}",
@@ -2958,7 +2984,7 @@ async fn info_handler(State(state): State<DebugState>) -> impl IntoResponse {
             started_at_iso: chrono::Utc::now().to_rfc3339(),
             uptime_secs: state.uptime_secs(),
             browser_connected: false,
-            browser_engine: state.browser_engine.clone(),
+            browser_engine: state.engine_label(),
             viewport: [DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H],
             tabs_cap,
             tabs_used,
@@ -2999,7 +3025,7 @@ async fn info_handler(State(state): State<DebugState>) -> impl IntoResponse {
         started_at_iso: chrono::Utc::now().to_rfc3339(),
         uptime_secs: state.uptime_secs(),
         browser_connected: connected,
-        browser_engine: state.browser_engine.clone(),
+        browser_engine: state.engine_label(),
         viewport: live_viewport,
         tabs_cap,
         tabs_used,

@@ -35,7 +35,10 @@ use schemars::JsonSchema;
 
 use crate::{DebugServerConfig, detect_proxy, start_debug_server};
 
-struct Server {
+/// One tool server. Cheap to clone (handles only); the HTTP transport builds a
+/// fresh instance per request, so every clone shares one browser.
+#[derive(Clone)]
+pub(crate) struct Server {
     base_url: Arc<RwLock<String>>,
     http: reqwest::Client,
 }
@@ -714,7 +717,19 @@ fn initial_base_url() -> String {
 
 // ── public entry point ───────────────────────────────
 
-pub async fn run() -> Result<()> {
+/// Where the tool server is exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransport {
+    /// Line-delimited JSON-RPC on stdin/stdout (the original behaviour).
+    Stdio,
+    /// Streamable HTTP on an address: what a node can dial when the engine
+    /// runs in a container, where there is no stdio to speak.
+    Http(std::net::SocketAddr),
+}
+
+/// Bring the in-process browser and debug server up and build the tool
+/// server, without serving it yet. Shared by both transports.
+pub(crate) async fn prepare() -> Result<Server> {
     // Install the rustls crypto provider once, before any reqwest::Client is
     // built (the debug server + browser download both use rustls-no-provider).
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -787,10 +802,119 @@ pub async fn run() -> Result<()> {
         base_url,
         http: client_builder.build().unwrap_or_default(),
     };
+    Ok(server)
+}
 
-    let transport = rmcp::transport::stdio();
-    let server_handle = server.serve(transport).await?;
-    server_handle.waiting().await?;
+/// Serve the tool server over the chosen transport.
+async fn serve_over(server: Server, transport: McpTransport) -> Result<()> {
+    match transport {
+        McpTransport::Stdio => {
+            let server_handle = server.serve(rmcp::transport::stdio()).await?;
+            server_handle.waiting().await?;
+            Ok(())
+        }
+        McpTransport::Http(bind) => serve_http(server, bind).await,
+    }
+}
 
+/// The original entry point: stdio.
+pub async fn run() -> Result<()> {
+    serve_over(prepare().await?, McpTransport::Stdio).await
+}
+
+/// Serve the same tools over stateless streamable HTTP.
+///
+/// Stateless on purpose: the evernight node dials an MCP entry with two
+/// independent POSTs per call (initialize, then tools/call) and never
+/// sends a session header, so a server that tracked sessions would reject
+/// every second request. json_response skips SSE framing for the same
+/// reason: nothing on the other end reads an event stream.
+///
+/// SHIRABE_MCP_TOKEN, when set, gates /mcp behind a bearer token. The debug
+/// API has no authentication layer at all, so a token is the only thing
+/// standing between a non-loopback bind and an open browser control
+/// surface; /health stays public because it answers liveness only.
+pub async fn run_http(bind: std::net::SocketAddr) -> Result<()> {
+    serve_over(prepare().await?, McpTransport::Http(bind)).await
+}
+
+async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+    };
+
+    // NeverSessionManager is rmcp's own "no sessions at all" mode; the
+    // stateful_mode/json_response switches alone would still allocate a
+    // session store that nothing ever uses.
+    let mcp = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true)
+            // The default host allow-list exists for browser-originated DNS
+            // rebinding; the caller here is a node process on loopback or a
+            // container bridge, so any Host header is accepted rather than
+            // silently refused.
+            .with_allowed_hosts(Vec::<String>::new()),
+    );
+
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .route("/mcp", axum::routing::any(serve_mcp))
+        .with_state(McpState {
+            mcp,
+            token: std::env::var("SHIRABE_MCP_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
+        });
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!(%bind, "mcp face listening (stateless streamable http)");
+    axum::serve(listener, app).await?;
     Ok(())
+}
+
+type McpService = rmcp::transport::streamable_http_server::StreamableHttpService<
+    Server,
+    rmcp::transport::streamable_http_server::session::never::NeverSessionManager,
+>;
+
+#[derive(Clone)]
+struct McpState {
+    mcp: McpService,
+    token: Option<String>,
+}
+
+async fn serve_mcp(
+    axum::extract::State(state): axum::extract::State<McpState>,
+    headers: axum::http::HeaderMap,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use tower::ServiceExt as _;
+
+    if let Some(expected) = &state.token {
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        if presented != Some(expected.as_str()) {
+            return axum::response::Response::builder()
+                .status(axum::http::StatusCode::UNAUTHORIZED)
+                .body(axum::body::Body::from("unauthorized"))
+                .unwrap_or_default();
+        }
+    }
+    match state.mcp.clone().oneshot(req).await {
+        // The service answers with tower's boxed body; axum's Response wants
+        // its own Body, and the conversion is lossless.
+        Ok(resp) => resp.map(axum::body::Body::new),
+        Err(e) => {
+            tracing::error!(error = %e, "mcp request failed");
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from("mcp request failed"))
+                .unwrap_or_default()
+        }
+    }
 }

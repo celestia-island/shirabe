@@ -36,7 +36,10 @@ foreign-engine = ["dep:libloading"]
 wry-backend = ["dep:wry", "dep:tao", "dep:gtk", "dep:glib", "dep:webkit2gtk", "dep:cairo-rs", "dep:javascriptcore-rs"]
 # Standalone MCP (Model Context Protocol) server. Hosts the debug HTTP API
 # in-process on an ephemeral port and exposes the browser tools over stdio.
-mcp = ["dep:rmcp", "dep:schemars", "dep:toml", "tokio/io-std"]
+# transport-streamable-http-server: the node-facing face. A browser engine in
+# a container cannot speak stdio to the evernight node, so the same tool
+# server is also served over stateless streamable HTTP.
+mcp = ["dep:rmcp", "dep:schemars", "dep:toml", "dep:tower", "tokio/io-std", "rmcp/transport-streamable-http-server"]
 
 [dependencies]
 
@@ -74,6 +77,7 @@ serde_json = "^1"
 sha2 = { version = "^0.11", optional = true }
 tokio = { version = "^1", features = ["rt-multi-thread", "net", "process", "macros", "time", "sync"] }
 tokio-tungstenite = { version = "^0.30", features = ["rustls-tls-webpki-roots"] }
+tower = { version = "^0.5", optional = true }
 tower-http = { version = "^0.7", features = ["cors", "compression-gzip"] }
 tracing = "^0.1"
 tracing-subscriber = { version = "^0.3", features = ["env-filter"] }
