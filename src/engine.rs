@@ -606,6 +606,7 @@ fn perf_lock_js(fps: u32) -> String {
 
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
@@ -760,6 +761,52 @@ pub(super) struct SpawnOptions {
     pub proxy: Option<String>,
     /// Bypass the machine-wide tab cap (SHIRABE_MAX_TABS, default 3).
     pub tab_override: bool,
+    /// Persistent profile directory. None keeps every browser on a scratch
+    /// profile that dies with the process (the historical behaviour); a path
+    /// pins cookies and storage so a later browser on the same directory
+    /// resumes the same logins. Resolve it through profile_dir_for.
+    pub profile_dir: Option<PathBuf>,
+}
+
+/// Who owns a browser profile.
+///
+/// The split is a policy, not a naming convention: a workspace profile is
+/// poolable and may be reclaimed when idle, while a user profile holds a
+/// person's own logins and must never be taken away implicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerKind {
+    Workspace,
+    User,
+}
+
+impl OwnerKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            OwnerKind::Workspace => "workspace",
+            OwnerKind::User => "user",
+        }
+    }
+}
+
+/// Reject anything that could escape the profile root: the owner id names a
+/// directory, so it is restricted to a conservative alphabet.
+pub(crate) fn valid_owner_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// <root>/profiles/<workspace|user>/<owner_id>.
+///
+/// Returns None for an invalid owner id -- callers must refuse the request
+/// rather than fall back to a shared directory.
+pub(crate) fn profile_dir_for(root: &Path, kind: OwnerKind, owner_id: &str) -> Option<PathBuf> {
+    if !valid_owner_id(owner_id) {
+        return None;
+    }
+    Some(root.join("profiles").join(kind.as_str()).join(owner_id))
 }
 
 pub(super) async fn spawn_browser(
@@ -815,6 +862,12 @@ pub(super) async fn spawn_browser(
                 }
                 if let Some(ref p) = opts.proxy {
                     args.push(format!("--proxy-server={p}"));
+                }
+                // A pinned profile keeps cookies and storage across browsers;
+                // without it every spawn starts from a scratch directory, so a
+                // re-open could never resume a login.
+                if let Some(ref dir) = opts.profile_dir {
+                    args.push(format!("--user-data-dir={}", dir.display()));
                 }
                 args.push(base_url.clone());
                 Command::new(&exe)
@@ -1233,7 +1286,10 @@ pub(super) async fn spawn_browser(
     // Per-command dispatch loop. Holds the child so chrome is reaped when
     // the loop exits (Shutdown / disconnect / all handles dropped).
     tokio::spawn(async move {
-        let client = client;
+        // One driver for the whole loop: the CDP client is cheap to clone and
+        // the wry driver is shared behind an Arc, so both dispatch through the
+        // same two-method seam.
+        let client = std::sync::Arc::new(PageDriver::Cdp(client));
         while let Some(cmd) = cmd_rx.recv().await {
             *last_activity.lock().await = Instant::now();
             if matches!(cmd, BrowserCommand::Shutdown) {
@@ -1246,9 +1302,9 @@ pub(super) async fn spawn_browser(
                     .await;
                 break;
             }
-            let c = client.clone();
+            let c = std::sync::Arc::clone(&client);
             tokio::spawn(async move {
-                dispatch_command(&c, cmd).await;
+                dispatch_command(c.as_ref(), cmd).await;
             });
         }
         drop(child); // kill_on_drop reaps chrome here.
@@ -1375,7 +1431,52 @@ async fn resolve_executable_blocking() -> Result<String, String> {
 
 // ── command dispatch ─────────────────────────────────────────────────────
 
-async fn dispatch_command(client: &CdpClient, cmd: BrowserCommand) {
+// -- page driver ---------------------------------------------------------
+//
+// Every command below talks to the page through exactly two operations:
+// command(method, params) (a raw protocol call) and evaluate(js) (run a
+// script and read its value). Keeping the seam that narrow is what lets a
+// second backend exist at all: the wry driver implements the same two
+// methods over WebKitGTK, and none of the fifteen cmd_* functions need to
+// know which one it is talking to.
+//
+// The wry driver presents itself as a CDP facade (same method names, same
+// parameter shapes) because the page-level JavaScript in this file --
+// element rectangles, native setters, scroll helpers, the a11y fallback --
+// is backend-neutral and must not be forked.
+
+/// Which page backend a dispatcher owns.
+enum PageDriver {
+    /// Chromium-family browser driven over CDP (the default).
+    Cdp(CdpClient),
+    /// WebKitGTK webview driven in-process (feature wry-backend).
+    #[cfg(feature = "wry-backend")]
+    Wry(std::sync::Arc<crate::wry_backend::WryDriver>),
+}
+
+impl PageDriver {
+    /// Raw protocol call. On the wry backend this is the CDP facade.
+    #[allow(dead_code)]
+    async fn command(&self, method: &str, params: Value) -> Result<Value, String> {
+        match self {
+            PageDriver::Cdp(client) => client.command(method, params).await,
+            #[cfg(feature = "wry-backend")]
+            PageDriver::Wry(driver) => driver.command(method, params).await,
+        }
+    }
+
+    /// Run a script and return its JSON value.
+    #[allow(dead_code)]
+    async fn evaluate(&self, expression: &str) -> Result<Value, String> {
+        match self {
+            PageDriver::Cdp(client) => client.evaluate(expression).await,
+            #[cfg(feature = "wry-backend")]
+            PageDriver::Wry(driver) => driver.evaluate(expression).await,
+        }
+    }
+}
+
+async fn dispatch_command(client: &PageDriver, cmd: BrowserCommand) {
     match cmd {
         // Intercepted by the dispatch loop before reaching dispatch_command.
         BrowserCommand::Shutdown => {} // unreachable — keeps the match exhaustive
@@ -1487,7 +1588,7 @@ async fn dispatch_command(client: &CdpClient, cmd: BrowserCommand) {
 /// Poll `document.readyState` until "complete" or `timeout_ms` elapses.
 /// Replaces fixed sleeps — faster on quick pages, robust against slow ones.
 /// Gives up (returns Ok) rather than failing the navigation on a timeout.
-async fn wait_ready_state(client: &CdpClient, timeout_ms: u64) -> Result<(), String> {
+async fn wait_ready_state(client: &PageDriver, timeout_ms: u64) -> Result<(), String> {
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms);
     // Let the navigation kick in before the first read (avoids reading the
     // previous document's readyState immediately after Page.navigate).
@@ -1507,7 +1608,7 @@ async fn wait_ready_state(client: &CdpClient, timeout_ms: u64) -> Result<(), Str
 }
 
 async fn cmd_navigate(
-    client: &CdpClient,
+    client: &PageDriver,
     url: &str,
     wait_for: Option<&str>,
 ) -> Result<NavigateResponse, String> {
@@ -1554,7 +1655,7 @@ async fn cmd_navigate(
 /// Navigate the page history back (back=true) or forward (back=false) via
 /// `Page.getNavigationHistory` + `Page.navigateToHistoryEntry`. No-op (not
 /// an error) when already at the start/end of the history.
-async fn cmd_navigate_history(client: &CdpClient, back: bool) -> Result<(), String> {
+async fn cmd_navigate_history(client: &PageDriver, back: bool) -> Result<(), String> {
     let resp = client
         .command("Page.getNavigationHistory", json!({}))
         .await
@@ -1592,7 +1693,7 @@ async fn cmd_navigate_history(client: &CdpClient, back: bool) -> Result<(), Stri
 }
 
 async fn cmd_screenshot(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: Option<&str>,
     full_page: bool,
 ) -> Result<ScreenshotResponse, String> {
@@ -1674,7 +1775,7 @@ fn png_dimensions_from_base64(b64: &str) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-async fn cmd_click(client: &CdpClient, selector: &str) -> Result<(), String> {
+async fn cmd_click(client: &PageDriver, selector: &str) -> Result<(), String> {
     // Scroll the element into view and read its center in viewport
     // coordinates — that's where the real mouse events land.
     let rect_js = format!(
@@ -1706,7 +1807,7 @@ async fn cmd_click(client: &CdpClient, selector: &str) -> Result<(), String> {
 /// events at viewport coords (x, y). Unlike a synthetic `el.click()`, this
 /// fires the full mousedown/mouseup/pointer sequence at real coordinates,
 /// so components driven by pointer events or hit-testing behave correctly.
-async fn dispatch_mouse_click(client: &CdpClient, x: f64, y: f64) -> Result<(), String> {
+async fn dispatch_mouse_click(client: &PageDriver, x: f64, y: f64) -> Result<(), String> {
     client
         .command(
             "Input.dispatchMouseEvent",
@@ -1732,7 +1833,7 @@ async fn dispatch_mouse_click(client: &CdpClient, x: f64, y: f64) -> Result<(), 
 }
 
 async fn cmd_type(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: &str,
     text: &str,
     clear_first: bool,
@@ -1774,7 +1875,7 @@ async fn cmd_type(
 }
 
 async fn cmd_evaluate(
-    client: &CdpClient,
+    client: &PageDriver,
     expression: &str,
     await_promise: bool,
 ) -> Result<EvaluateResponse, String> {
@@ -1818,7 +1919,7 @@ async fn cmd_evaluate(
 }
 
 async fn cmd_dom_query(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: &str,
     attribute: Option<&str>,
     computed: bool,
@@ -1902,7 +2003,7 @@ async fn cmd_dom_query(
         .map_err(|e| format!("dom query deserialize: {e}"))
 }
 
-async fn cmd_is_ready(client: &CdpClient) -> Result<ReadyResponse, String> {
+async fn cmd_is_ready(client: &PageDriver) -> Result<ReadyResponse, String> {
     let js = r#"(() => { const w = !!globalThis.__wasmExports; const h = document.documentElement.dataset.tairitsuReady === 'hydrated'; return JSON.stringify({ ready: w && h, wasm_loaded: w, hydrated: h, url: location.href }); })()"#;
     let val = client
         .evaluate(js)
@@ -1915,7 +2016,7 @@ async fn cmd_is_ready(client: &CdpClient) -> Result<ReadyResponse, String> {
         .map_err(|e| format!("is_ready deserialize: {e}"))
 }
 
-async fn cmd_press(client: &CdpClient, key: &str) -> Result<(), String> {
+async fn cmd_press(client: &PageDriver, key: &str) -> Result<(), String> {
     let k = resolve_key(key)?;
     // A bare printable char (no modifiers) is inserted via the real text
     // path; everything else (special keys, modifier combos) goes through
@@ -2084,7 +2185,7 @@ fn resolve_key(spec: &str) -> Result<KeySpec, String> {
 }
 
 async fn cmd_scroll(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: Option<&str>,
     x: f64,
     y: f64,
@@ -2104,7 +2205,7 @@ async fn cmd_scroll(
     Ok(())
 }
 
-async fn cmd_resize(client: &CdpClient, width: u32, height: u32) -> Result<(), String> {
+async fn cmd_resize(client: &PageDriver, width: u32, height: u32) -> Result<(), String> {
     client
         .command(
             "Emulation.setDeviceMetricsOverride",
@@ -2116,7 +2217,7 @@ async fn cmd_resize(client: &CdpClient, width: u32, height: u32) -> Result<(), S
     Ok(())
 }
 
-async fn cmd_viewport(client: &CdpClient) -> Result<ViewportResponse, String> {
+async fn cmd_viewport(client: &PageDriver) -> Result<ViewportResponse, String> {
     let js = r#"(() => { const dpr = window.devicePixelRatio || 1; return JSON.stringify({ width: window.innerWidth, height: window.innerHeight, device_pixel_ratio: dpr }); })()"#;
     let val = client
         .evaluate(js)
@@ -2130,7 +2231,7 @@ async fn cmd_viewport(client: &CdpClient) -> Result<ViewportResponse, String> {
 }
 
 async fn cmd_a11y(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: Option<&str>,
     depth: u32,
 ) -> Result<Vec<A11yNode>, String> {
@@ -2151,7 +2252,7 @@ async fn cmd_a11y(
 /// accurate than the JS walker (computed names, implicit/ARIA roles, shadow
 /// DOM). Ignored nodes are hoisted so structural wrappers don't consume the
 /// caller's depth budget.
-async fn a11y_via_cdp(client: &CdpClient, depth: u32) -> Result<Vec<A11yNode>, String> {
+async fn a11y_via_cdp(client: &PageDriver, depth: u32) -> Result<Vec<A11yNode>, String> {
     let resp = client
         .command("Accessibility.getFullAXTree", json!({}))
         .await
@@ -2291,7 +2392,7 @@ fn a11y_states(n: &Value) -> Vec<String> {
 }
 
 async fn a11y_via_js(
-    client: &CdpClient,
+    client: &PageDriver,
     selector: Option<&str>,
     depth: u32,
 ) -> Result<Vec<A11yNode>, String> {
@@ -2334,7 +2435,7 @@ return JSON.stringify([tree])
     serde_json::from_str::<Vec<A11yNode>>(json_str).map_err(|e| format!("a11y deserialize: {e}"))
 }
 
-async fn cmd_performance(client: &CdpClient) -> Result<PerformanceMetrics, String> {
+async fn cmd_performance(client: &PageDriver) -> Result<PerformanceMetrics, String> {
     let js = r#"(() => { var nav = performance.getEntriesByType('navigation')[0] || {}; var fcp = null; try { fcp = performance.getEntriesByName('first-contentful-paint')[0].startTime || null; } catch(e) {} var dn = document.querySelectorAll('*').length; var heap = null; try { heap = Math.round((performance.memory ? performance.memory.usedJSHeapSize : 0) / 1048576 * 100) / 100; } catch(e) {} return JSON.stringify({ dom_content_loaded_ms: Math.round((nav.domContentLoadedEventEnd - nav.startTime) * 100) / 100 || null, dom_complete_ms: Math.round((nav.domComplete - nav.startTime) * 100) / 100 || null, load_event_ms: Math.round((nav.loadEventEnd - nav.startTime) * 100) / 100 || null, fcp_ms: fcp ? Math.round(fcp * 100) / 100 : null, lcp_ms: null, cls: null, dom_nodes: dn, js_heap_used_mb: heap, wasm_loaded: !!globalThis.__wasmExports, hydrated: document.documentElement.dataset.tairitsuReady === 'hydrated', timestamp: new Date().toISOString() }); })()"#;
     let val = client
         .evaluate(js)
@@ -2348,7 +2449,7 @@ async fn cmd_performance(client: &CdpClient) -> Result<PerformanceMetrics, Strin
 }
 
 async fn cmd_drag(
-    client: &CdpClient,
+    client: &PageDriver,
     from_selector: &str,
     to_selector: &str,
     steps: u32,
@@ -2520,6 +2621,9 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
     let opts = SpawnOptions {
         proxy: state.proxy.clone(),
         tab_override,
+        // Opt-in: the default stays scratch-and-gone so nothing changes for
+        // callers that never asked for a persistent profile.
+        profile_dir: std::env::var_os("SHIRABE_PROFILE_DIR").map(PathBuf::from),
     };
     match tokio::time::timeout(
         Duration::from_secs(45),
@@ -3498,7 +3602,10 @@ async fn await_op<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::{png_dimensions_from_base64, resolve_url};
+    use super::{
+        OwnerKind, png_dimensions_from_base64, profile_dir_for, resolve_url, valid_owner_id,
+    };
+    use std::path::Path;
 
     #[test]
     fn resolve_url_passes_absolute_schemes_through() {
@@ -3540,5 +3647,40 @@ mod tests {
     fn png_dimensions_rejects_garbage() {
         assert_eq!(png_dimensions_from_base64("not-a-png"), None);
         assert_eq!(png_dimensions_from_base64(""), None);
+    }
+
+    // MUT:owner-id-whitelist -- widen valid_owner_id to accept '.' or '/' and
+    // the traversal test below goes red.
+    #[test]
+    fn owner_ids_reject_path_traversal() {
+        for bad in ["", "..", "a/b", "a\\b", "a b", ".hidden"] {
+            assert!(!valid_owner_id(bad), "{bad:?} must be rejected");
+        }
+        let long = "x".repeat(65);
+        assert!(!valid_owner_id(&long), "over-long ids must be rejected");
+        for good in ["ws-1", "user_2", "A9"] {
+            assert!(valid_owner_id(good), "{good:?} must be accepted");
+        }
+        let max = "y".repeat(64);
+        assert!(
+            valid_owner_id(&max),
+            "a 64-char id is the boundary and must pass"
+        );
+    }
+
+    // MUT:profile-split -- make both kinds resolve to the same directory and
+    // this test goes red.
+    #[test]
+    fn profile_dir_splits_workspace_from_user() {
+        let root = Path::new("/data");
+        let workspace = profile_dir_for(root, OwnerKind::Workspace, "team-1").unwrap();
+        let user = profile_dir_for(root, OwnerKind::User, "team-1").unwrap();
+        assert_eq!(workspace, Path::new("/data/profiles/workspace/team-1"));
+        assert_eq!(user, Path::new("/data/profiles/user/team-1"));
+        assert_ne!(
+            workspace, user,
+            "the two kinds must never share a directory"
+        );
+        assert_eq!(profile_dir_for(root, OwnerKind::User, "../etc"), None);
     }
 }

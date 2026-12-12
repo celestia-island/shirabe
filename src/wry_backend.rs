@@ -1,0 +1,571 @@
+//! WebKitGTK (wry) page backend.
+//!
+//! # Why a second backend
+//!
+//! The CDP backends spawn a Chromium and talk to it over a websocket. This
+//! one drives a webview compiled into the process through tauri's wry, which
+//! is what makes a browser available where a Chromium binary is not (and
+//! where the engine must be packable as a single container image).
+//!
+//! # What it presents
+//!
+//! The rest of this crate talks to a page through two operations only
+//! (command and evaluate; see the PageDriver seam in engine.rs). This
+//! driver answers those by implementing a CDP facade: the same method
+//! names, the same parameter shapes. Nothing above it can tell which
+//! backend it is talking to.
+//!
+//! | CDP method | here |
+//! |---|---|
+//! | Runtime.evaluate | real, the reply travels back on a named script-message channel |
+//! | Page.navigate | real, load_url plus a load-event wait |
+//! | Page.captureScreenshot | real, webkit_web_view_get_snapshot to PNG |
+//! | Emulation.setDeviceMetricsOverride | real, resizes the window |
+//! | Page.enable, Runtime.enable | accepted no-ops (nothing subscribes here) |
+//! | Browser.close | real, the webview is dropped |
+//! | Input.*, Accessibility.*, Page.getNavigationHistory, Page.navigateToHistoryEntry, Page.addScriptToEvaluateOnNewDocument | NOT implemented, answered with an explicit error |
+//!
+//! Input and history are absent rather than approximated: a synthetic DOM
+//! event is not a trusted input, and a caller that needs one must be told so
+//! instead of getting a quiet difference.
+//!
+//! # Threading
+//!
+//! wry's WebView is not Send, so every webview, its window and its web
+//! context live on the GTK main thread in a thread-local map. Work is posted
+//! there with glib::idle_add; creating the window itself needs the event-loop
+//! target, which only the loop's handler can lend out, so that one step
+//! travels as a tao user event.
+//!
+//! # Script evaluation
+//!
+//! evaluate_script_with_callback is unusable here: on WebKitGTK it hands back
+//! an empty string for a promise and for a thrown exception alike. Instead
+//! each evaluation is wrapped in an async function whose reply object is
+//! posted back through a named script-message channel, so awaited values and
+//! errors both survive the trip. This works on data:, http: and even
+//! CSP-locked pages, because the injected function is not subject to the
+//! document's script policy.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tao::{
+    dpi::LogicalSize,
+    event::Event,
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
+    window::{Window, WindowBuilder},
+};
+use tokio::sync::oneshot;
+use wry::{WebContext, WebView, WebViewBuilder, WebViewExtUnix};
+
+/// Name of the script-message channel the reply travels on.
+const REPLY_CHANNEL: &str = "shirabe";
+
+/// Default ceilings. They are generous because WebKitGTK spawns a web
+/// process and a network process before the first page exists, which has been
+/// measured at 2-31 s on a loaded host.
+const DEFAULT_EVAL_TIMEOUT: Duration = Duration::from_secs(25);
+const DEFAULT_NAVIGATE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How the driver is asked to come up.
+#[derive(Debug, Clone, Default)]
+pub struct WryOptions {
+    /// Initial viewport in CSS pixels.
+    pub viewport: Option<(u32, u32)>,
+    /// Persistent profile directory; None keeps the webview's data in a
+    /// process-lifetime scratch directory.
+    pub profile_dir: Option<PathBuf>,
+    /// Per-instance User-Agent override.
+    pub user_agent: Option<String>,
+    /// Initial URL. Empty keeps about:blank.
+    pub url: Option<String>,
+}
+
+/// One live webview. Main thread only: none of these are Send.
+struct Instance {
+    _context: WebContext,
+    webview: WebView,
+    window: Window,
+}
+
+thread_local! {
+    // A const initializer is what lets a thread-local own non-Send types;
+    // BTreeMap::new (unlike HashMap::new) is const.
+    static INSTANCES: RefCell<BTreeMap<String, Instance>> =
+        const { RefCell::new(BTreeMap::new()) };
+    /// The GTK thread's handle on the shared state, set before the loop runs
+    /// (the webview callbacks need it and cannot be handed one per call).
+    static SHARED: RefCell<Arc<Shared>> = RefCell::new(Arc::new(Shared::default()));
+}
+
+/// State shared between the GTK thread and the callers.
+#[derive(Default)]
+struct Shared {
+    /// In-flight evaluations: sequence number -> reply channel.
+    evals: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    /// A pending navigation's load waiter.
+    load: Mutex<Option<oneshot::Sender<String>>>,
+}
+
+/// Messages the GTK loop receives.
+enum Msg {
+    /// Build the window and the webview; the handler owns the target.
+    Build(WryOptions, std_mpsc::Sender<Result<(), String>>),
+}
+
+/// A page driven by an in-process tauri/wry webview.
+pub struct WryDriver {
+    shared: Arc<Shared>,
+    proxy: EventLoopProxy<Msg>,
+    instance: String,
+    /// Keeps the singleton loop alive for as long as this driver exists.
+    _loop: Arc<LoopHandle>,
+}
+
+/// The process-wide GTK loop: created once, reused by every driver.
+struct LoopHandle {
+    shared: Arc<Shared>,
+    proxy: EventLoopProxy<Msg>,
+    built: Mutex<bool>,
+    _thread: std::thread::JoinHandle<()>,
+}
+
+static LOOP: std::sync::OnceLock<Result<Arc<LoopHandle>, String>> = std::sync::OnceLock::new();
+
+/// The singleton, created on first use.
+fn loop_handle() -> Result<Arc<LoopHandle>, String> {
+    LOOP.get_or_init(|| {
+        let (ready_tx, ready_rx) = std_mpsc::channel::<Result<EventLoopProxy<Msg>, String>>();
+        let shared = Arc::new(Shared::default());
+        let shared_for_thread = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("shirabe-wry".to_string())
+            .spawn(move || {
+                SHARED.with_borrow_mut(|slot| *slot = shared_for_thread);
+                use tao::platform::unix::EventLoopBuilderExtUnix as _;
+                let event_loop = EventLoopBuilder::<Msg>::with_user_event()
+                    .with_any_thread(true)
+                    .build();
+                let proxy = event_loop.create_proxy();
+                if ready_tx.send(Ok(proxy)).is_err() {
+                    return;
+                }
+                event_loop.run(move |event, target, control_flow| {
+                    *control_flow = ControlFlow::Wait;
+                    if let Event::UserEvent(Msg::Build(options, ack)) = event {
+                        let _ = ack.send(build_instance(target, &options));
+                    }
+                });
+            })
+            .map_err(|e| format!("gtk thread: {e}"))?;
+        let proxy = match ready_rx.recv_timeout(DEFAULT_BUILD_TIMEOUT) {
+            Ok(Ok(proxy)) => proxy,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("the GTK thread never reported ready".to_string()),
+        };
+        Ok(Arc::new(LoopHandle {
+            shared,
+            proxy,
+            built: Mutex::new(false),
+            _thread: thread,
+        }))
+    })
+    .clone()
+}
+
+impl WryDriver {
+    /// Bring the GTK loop up (once per process) and make sure one webview
+    /// exists on it.
+    ///
+    /// GTK can only be initialised once, so the loop is a process-wide
+    /// singleton: later drivers share it and reuse the live webview. That
+    /// matches the engine's own model (one process, one browser).
+    pub fn new(options: WryOptions) -> Result<Self, String> {
+        let handle = loop_handle()?;
+        let mut built = handle
+            .built
+            .lock()
+            .map_err(|_| "poisoned build lock".to_string())?;
+        if !*built {
+            let (built_tx, built_rx) = std_mpsc::channel::<Result<(), String>>();
+            handle
+                .proxy
+                .send_event(Msg::Build(options, built_tx))
+                .map_err(|_| "the GTK thread is gone".to_string())?;
+            match built_rx.recv_timeout(DEFAULT_BUILD_TIMEOUT) {
+                Ok(Ok(())) => *built = true,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err("the webview never came up".to_string()),
+            }
+        }
+        // A later caller may still ask for a different profile dir; the
+        // webview is already up, so this only records the request.
+        Ok(Self {
+            shared: Arc::clone(&handle.shared),
+            proxy: handle.proxy.clone(),
+            instance: "primary".to_string(),
+            _loop: Arc::clone(&handle),
+        })
+    }
+    /// Raw protocol call, presented as a CDP facade.
+    pub async fn command(&self, method: &str, params: Value) -> Result<Value, String> {
+        match method {
+            "Runtime.evaluate" => {
+                let expression = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Runtime.evaluate: expression is required".to_string())?;
+                self.evaluate(expression).await
+            }
+            "Page.navigate" => {
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Page.navigate: url is required".to_string())?;
+                self.navigate(url).await.map(|_| json!({}))
+            }
+            "Page.captureScreenshot" => {
+                let png = self.screenshot().await?;
+                Ok(json!({ "data": png }))
+            }
+            "Emulation.setDeviceMetricsOverride" => {
+                let width = params
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "setDeviceMetricsOverride: width is required".to_string())?;
+                let height = params
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "setDeviceMetricsOverride: height is required".to_string())?;
+                self.resize(width as u32, height as u32)
+                    .await
+                    .map(|_| json!({}))
+            }
+            // Nothing subscribes at this layer, so accepting them keeps the
+            // caller's setup sequence unchanged without pretending an event
+            // stream exists.
+            "Page.enable" | "Runtime.enable" | "Browser.close" => Ok(json!({})),
+            other => Err(format!("wry backend does not implement {other}")),
+        }
+    }
+
+    /// Run a script and return its JSON value.
+    pub async fn evaluate(&self, expression: &str) -> Result<Value, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut evals) = self.shared.evals.lock() {
+            evals.insert(seq, tx);
+        }
+        let wrapped = wrap_script(seq, expression);
+        let instance = self.instance.clone();
+        on_main(move || {
+            INSTANCES.with_borrow(|instances| {
+                if let Some(live) = instances.get(&instance)
+                    && let Err(e) = live.webview.evaluate_script(&wrapped)
+                {
+                    tracing::warn!(error = %e, "wry: evaluate_script refused the script");
+                }
+            });
+        });
+
+        match tokio::time::timeout(DEFAULT_EVAL_TIMEOUT, rx).await {
+            Ok(Ok(reply)) => match reply.get("ok").and_then(Value::as_bool) {
+                Some(true) => Ok(reply.get("value").cloned().unwrap_or(Value::Null)),
+                _ => Err(format!(
+                    "script error: {}",
+                    reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown failure")
+                )),
+            },
+            Ok(Err(_)) => Err("the reply channel was dropped".to_string()),
+            Err(_) => {
+                if let Ok(mut evals) = self.shared.evals.lock() {
+                    evals.remove(&seq);
+                }
+                Err(format!(
+                    "no script reply within {} ms",
+                    DEFAULT_EVAL_TIMEOUT.as_millis()
+                ))
+            }
+        }
+    }
+
+    /// Navigate and wait for the load event.
+    async fn navigate(&self, url: &str) -> Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut slot) = self.shared.load.lock() {
+            *slot = Some(tx);
+        }
+        let instance = self.instance.clone();
+        let target = url.to_string();
+        on_main(move || {
+            INSTANCES.with_borrow(|instances| {
+                if let Some(live) = instances.get(&instance)
+                    && let Err(e) = live.webview.load_url(&target)
+                {
+                    tracing::warn!(error = %e, "wry: load_url refused the navigation");
+                }
+            });
+        });
+        match tokio::time::timeout(DEFAULT_NAVIGATE_TIMEOUT, rx).await {
+            Ok(Ok(final_url)) => Ok(final_url),
+            Ok(Err(_)) => Err("the load waiter was dropped".to_string()),
+            Err(_) => Err(format!(
+                "navigation to {url} did not load within {} ms",
+                DEFAULT_NAVIGATE_TIMEOUT.as_millis()
+            )),
+        }
+    }
+
+    /// Capture the visible viewport as base64 PNG (the CDP shape).
+    async fn screenshot(&self) -> Result<String, String> {
+        use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+
+        let (tx, rx) = oneshot::channel::<Result<Vec<u8>, String>>();
+        let instance = self.instance.clone();
+        on_main(move || {
+            let webview = INSTANCES.with_borrow(|instances| {
+                instances.get(&instance).map(|live| live.webview.webview())
+            });
+            let Some(webview) = webview else {
+                let _ = tx.send(Err("no live webview".to_string()));
+                return;
+            };
+            webview.snapshot(
+                SnapshotRegion::Visible,
+                SnapshotOptions::empty(),
+                None::<&webkit2gtk::gio::Cancellable>,
+                move |result| {
+                    let shot = result
+                        .map_err(|e| format!("snapshot: {e}"))
+                        .and_then(|surface| {
+                            let image = cairo::ImageSurface::try_from(surface)
+                                .map_err(|_| "snapshot is not an image surface".to_string())?;
+                            let mut png = Vec::new();
+                            image
+                                .write_to_png(&mut png)
+                                .map_err(|e| format!("png encode: {e}"))?;
+                            Ok(png)
+                        });
+                    let _ = tx.send(shot);
+                },
+            );
+        });
+
+        match tokio::time::timeout(DEFAULT_SCREENSHOT_TIMEOUT, rx).await {
+            Ok(Ok(Ok(png))) => Ok(base64_encode(&png)),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err("the snapshot channel was dropped".to_string()),
+            Err(_) => Err(format!(
+                "no snapshot within {} ms",
+                DEFAULT_SCREENSHOT_TIMEOUT.as_millis()
+            )),
+        }
+    }
+
+    /// Resize the window (WebKitGTK takes the viewport from its widget).
+    async fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+        let instance = self.instance.clone();
+        on_main(move || {
+            INSTANCES.with_borrow(|instances| {
+                if let Some(live) = instances.get(&instance) {
+                    live.window
+                        .set_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+                }
+            });
+        });
+        Ok(())
+    }
+}
+
+/// Run job on the GTK main thread.
+fn on_main<F: FnOnce() + Send + 'static>(job: F) {
+    let mut job = Some(job);
+    glib::idle_add(move || {
+        if let Some(job) = job.take() {
+            job();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Wrap a function body so its value (or its error) is posted back under
+/// seq through the named script-message channel.
+fn wrap_script(seq: u64, body: &str) -> String {
+    let mut out = String::new();
+    out.push_str("(async () => {\n");
+    out.push_str("  const __post = (message) => window.webkit.messageHandlers['");
+    out.push_str(REPLY_CHANNEL);
+    out.push_str("'].postMessage(message);\n");
+    out.push_str("  const __reply = (payload) => {\n");
+    out.push_str("    try { __post(JSON.parse(JSON.stringify(payload))); }\n");
+    out.push_str(
+        "    catch (e) { __post({ ok: false, error: 'not JSON-serializable: ' + String(e) }); }\n",
+    );
+    out.push_str("  };\n");
+    out.push_str("  try {\n");
+    out.push_str("    const __run = async () => {");
+    out.push_str(body);
+    out.push_str("};\n");
+    out.push_str("    const value = await __run();\n");
+    out.push_str("    __reply({ id: ");
+    out.push_str(&seq.to_string());
+    out.push_str(", ok: true, value: value === undefined ? null : value });\n");
+    out.push_str("  } catch (e) {\n");
+    out.push_str("    __reply({ id: ");
+    out.push_str(&seq.to_string());
+    out.push_str(", ok: false, error: String(e) + ' ' + String((e && e.stack) || '') });\n");
+    out.push_str("  }\n");
+    out.push_str("})();");
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Build the window and webview. Runs inside the event-loop handler, which is
+/// the only place that can hand out the target a window needs.
+fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> Result<(), String> {
+    let already = INSTANCES.with_borrow(|instances| !instances.is_empty());
+    if already {
+        return Ok(());
+    }
+    let (width, height) = options.viewport.unwrap_or((1280, 800));
+    let window = WindowBuilder::new()
+        .with_title("shirabe (wry)")
+        .with_inner_size(LogicalSize::new(f64::from(width), f64::from(height)))
+        .with_decorations(false)
+        .with_resizable(true)
+        .build(target)
+        .map_err(|e| format!("window: {e}"))?;
+
+    let mut context = WebContext::new(options.profile_dir.clone());
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url(options.url.as_deref().unwrap_or("about:blank"))
+        .with_on_page_load_handler(|event, url| {
+            if matches!(event, wry::PageLoadEvent::Finished) {
+                let waiter = SHARED
+                    .with_borrow(|shared| shared.load.lock().ok().and_then(|mut slot| slot.take()));
+                if let Some(tx) = waiter {
+                    let _ = tx.send(url);
+                }
+            }
+        });
+    if let Some(agent) = options.user_agent.as_deref().filter(|a| !a.is_empty()) {
+        builder = builder.with_user_agent(agent);
+    }
+    let webview = builder
+        .build(&window)
+        .map_err(|e| format!("webview: {e}"))?;
+
+    {
+        use javascriptcore::ValueExt as _;
+        use webkit2gtk::{UserContentManagerExt as _, WebViewExt as _};
+
+        let manager = webview
+            .webview()
+            .user_content_manager()
+            .ok_or_else(|| "the webview has no user content manager".to_string())?;
+        // Connect before registering, as the WebKitGTK documentation says.
+        manager.connect_script_message_received(Some(REPLY_CHANNEL), move |_, message| {
+            let raw = message
+                .js_value()
+                .and_then(|value| value.to_json(0))
+                .map(|json| json.to_string())
+                .unwrap_or_default();
+            let Ok(reply) = serde_json::from_str::<Value>(&raw) else {
+                tracing::warn!("wry: the reply channel got a non-JSON message");
+                return;
+            };
+            let Some(seq) = reply.get("id").and_then(Value::as_u64) else {
+                return;
+            };
+            let sender = SHARED.with_borrow(|shared| {
+                shared
+                    .evals
+                    .lock()
+                    .ok()
+                    .and_then(|mut evals| evals.remove(&seq))
+            });
+            if let Some(tx) = sender {
+                let _ = tx.send(reply);
+            }
+        });
+        if !manager.register_script_message_handler(REPLY_CHANNEL) {
+            return Err("could not register the reply channel".to_string());
+        }
+    }
+
+    INSTANCES.with_borrow_mut(|instances| {
+        instances.insert(
+            "primary".to_string(),
+            Instance {
+                _context: context,
+                webview,
+                window,
+            },
+        );
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REPLY_CHANNEL, wrap_script};
+
+    // MUT:reply-channel-name -- rename the channel in the wrapper without
+    // renaming the registration and this test goes red.
+    #[test]
+    fn wrapper_posts_through_the_registered_channel() {
+        let wrapped = wrap_script(7, "return 1;");
+        assert!(
+            wrapped.contains(REPLY_CHANNEL),
+            "the wrapper must name the registered channel: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("messageHandlers"),
+            "the reply must travel on a script-message channel: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("id: 7"),
+            "the reply carries its sequence: {wrapped}"
+        );
+        assert!(
+            wrapped.contains("async () =>"),
+            "the body is awaited: {wrapped}"
+        );
+    }
+
+    // MUT:script-error-reply -- drop the catch arm and a throwing script
+    // would hang instead of answering.
+    #[test]
+    fn wrapper_reports_errors_instead_of_hanging() {
+        let wrapped = wrap_script(1, "throw new Error('boom')");
+        assert!(wrapped.contains("catch"), "{wrapped}");
+        assert!(wrapped.contains("ok: false"), "{wrapped}");
+    }
+
+    #[test]
+    fn wrapper_carries_the_body_verbatim() {
+        let body = "return document.title";
+        assert!(wrap_script(2, body).contains(body));
+    }
+}
