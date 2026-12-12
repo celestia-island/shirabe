@@ -405,6 +405,8 @@ mod tests {
     // MUT:auto-expands -- fold Backend::Wry into the Auto arm, or empty the
     // Auto arm, and the first assertion fails; map a foreign backend back
     // onto Chrome's well-known paths and the second one does.
+    // MUT:auto-paths -- that second half under its own name: map a foreign
+    // backend back onto Chrome's well-known paths and it fails.
     #[test]
     fn auto_still_expands_to_the_chrome_candidates() {
         let auto = candidate_names(Backend::Auto);

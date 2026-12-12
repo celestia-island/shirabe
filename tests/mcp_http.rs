@@ -57,6 +57,15 @@ impl Server {
                 cmd.env_remove("SHIRABE_MCP_ALLOWED_HOSTS");
             }
         }
+        // The child takes a tab slot like any shirabe. With the machine-wide
+        // lease file, a browser some other process has up can deny it ("tab cap
+        // reached") and turn the display test into a coin toss.
+        let lease = std::env::temp_dir().join(format!(
+            "shirabe-mcp-http-{}.lease.jsonl",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_file(&lease);
+        cmd.env("SHIRABE_LEASE_FILE", lease);
         for (name, value) in env {
             cmd.env(name, value);
         }
@@ -422,6 +431,8 @@ fn a_refused_action_is_an_error_not_a_success() {
 
     // Console output is not captured on wry, and the tool says so rather than
     // answering an empty list that reads as a clean console.
+    // MUT:console-honest -- let /console answer an empty list on wry and this
+    // reads a result where the error should be.
     let console = call(port, "browser_console_messages", json!({}));
     let message = console["error"]["message"].as_str().unwrap_or("");
     assert!(

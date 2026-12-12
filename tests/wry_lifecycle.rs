@@ -181,6 +181,9 @@ async fn close_and_restart_both_hand_back_a_working_browser() {
     // exited, or let the teardown reset the build flag after a delay rather
     // than inside the job that destroys the webview, and a round fails with
     // "no script reply within 25000 ms" (restart fails every time).
+    //
+    // MUT:close-is-real -- make Browser.close a no-op again (leave the webview
+    // in place) and the old page's mark is still readable after the teardown.
     for round in 1..=4 {
         let set = post(
             port,

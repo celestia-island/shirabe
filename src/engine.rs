@@ -1374,13 +1374,8 @@ pub(super) async fn spawn_browser(
     let watch_tx = cmd_tx.clone();
     tokio::spawn(async move {
         loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                // The dispatch loop dropped its receiver, so this browser is
-                // gone. A watchdog that outlives it keeps refreshing, and
-                // refresh() re-inserts a missing entry: the slot the loop
-                // just released would be pinned until the next recycle.
-                _ = watch_tx.closed() => break,
+            if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {
+                break;
             }
             watch_lease.refresh();
             if !idle_timeout.is_zero() && watch_activity.lock().await.elapsed() >= idle_timeout {
@@ -1459,6 +1454,20 @@ fn active_backend_label() -> String {
     }
 }
 
+/// One watchdog interval, or an early return: false once the dispatch loop
+/// has dropped its receiver, i.e. the browser this watchdog belongs to is
+/// gone. Both backends go through here. A watchdog that outlives its browser
+/// keeps refreshing the tab lease, and refresh() re-inserts a missing entry:
+/// the slot the loop just released would be pinned until the next recycle.
+/// No machine that runs these tests has a Chromium for the CDP watchdog, so
+/// its use of this is pinned here rather than through a browser.
+async fn watchdog_tick(tx: &mpsc::Sender<BrowserCommand>, every: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(every) => true,
+        _ = tx.closed() => false,
+    }
+}
+
 /// Spawn the wry (WebKitGTK) driver and serve commands from it.
 ///
 /// Everything the Chromium path does around the browser — resolve the
@@ -1477,6 +1486,42 @@ async fn spawn_wry(
     lease: TabLease,
     base_url: String,
 ) -> Result<BrowserHandle, String> {
+    // Resource-guard watchdog, with the same duties as the Chromium one:
+    // refresh the tab-lease heartbeat every 2 s (the entry is evicted as
+    // stale after 10 s without one, so a wry browser that never refreshed
+    // reported tabs_used:0 while its webview was alive), recycle after the
+    // idle timeout (0 disables it), and stop when the dispatch loop is gone.
+    // That last duty is the one that was missing: refresh() re-inserts a
+    // missing entry, so a watchdog that outlives its browser pins the tab
+    // slot for good (measured: three close/rebuild rounds and the fourth
+    // spawn answered "tab cap reached (3/3)" every time after).
+    // It starts before the webview is built on purpose: that build can take
+    // tens of seconds, and a lease nobody refreshes for ten is evicted as stale
+    // while the browser is still coming up (measured: tabs_used read 0 from the
+    // 11th second of a 19-second boot).
+    let idle_secs: u64 = std::env::var("SHIRABE_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300);
+    let watch_lease = lease.clone();
+    let watch_activity = Arc::clone(&last_activity);
+    let watch_tx = cmd_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {
+                break;
+            }
+            watch_lease.refresh();
+            if idle_secs != 0
+                && watch_activity.lock().await.elapsed() >= Duration::from_secs(idle_secs)
+            {
+                tracing::info!(idle_secs, "idle timeout — closing the webview");
+                let _ = watch_tx.send(BrowserCommand::Shutdown).await;
+                break;
+            }
+        }
+    });
+
     if opts.proxy.is_some() {
         tracing::warn!(
             "a proxy was requested, but the wry backend does not apply one: its pages go out directly"
@@ -1491,39 +1536,6 @@ async fn spawn_wry(
     })?;
     *connected.write().await = true;
     tracing::info!(backend = "wry", "webview ready");
-
-    // Resource-guard watchdog, with the same duties as the Chromium one:
-    // refresh the tab-lease heartbeat every 2 s (the entry is evicted as
-    // stale after 10 s without one, so a wry browser that never refreshed
-    // reported tabs_used:0 while its webview was alive), recycle after the
-    // idle timeout (0 disables it), and stop when the dispatch loop is gone.
-    // That last duty is the one that was missing: refresh() re-inserts a
-    // missing entry, so a watchdog that outlives its browser pins the tab
-    // slot for good (measured: three close/rebuild rounds and the fourth
-    // spawn answered "tab cap reached (3/3)" every time after).
-    let idle_secs: u64 = std::env::var("SHIRABE_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(300);
-    let watch_lease = lease.clone();
-    let watch_activity = Arc::clone(&last_activity);
-    let watch_tx = cmd_tx.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                _ = watch_tx.closed() => break,
-            }
-            watch_lease.refresh();
-            if idle_secs != 0
-                && watch_activity.lock().await.elapsed() >= Duration::from_secs(idle_secs)
-            {
-                tracing::info!(idle_secs, "idle timeout — closing the webview");
-                let _ = watch_tx.send(BrowserCommand::Shutdown).await;
-                break;
-            }
-        }
-    });
 
     let loop_connected = Arc::clone(&connected);
     tokio::spawn(async move {
@@ -3925,10 +3937,37 @@ async fn await_op<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OwnerKind, ProfileSpec, parse_profile_dir, png_dimensions_from_base64, profile_dir_for,
-        profile_dir_from_env, resolve_url, valid_owner_id,
+        BrowserCommand, OwnerKind, ProfileSpec, parse_profile_dir, png_dimensions_from_base64,
+        profile_dir_for, profile_dir_from_env, resolve_url, valid_owner_id, watchdog_tick,
     };
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// MUT:watchdog-exit -- let the tick wait out its interval regardless of
+    /// the receiver, and this only ends at the test's own bound (or never).
+    #[tokio::test]
+    async fn a_watchdog_tick_ends_when_its_browser_is_gone() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<BrowserCommand>(1);
+        drop(rx);
+        let tick = tokio::time::timeout(
+            Duration::from_secs(5),
+            watchdog_tick(&tx, Duration::from_secs(3600)),
+        )
+        .await;
+        assert_eq!(
+            tick,
+            Ok(false),
+            "the tick must end as soon as the receiver is gone"
+        );
+        // With a live receiver the interval runs its course.
+        let (tx, _rx) = tokio::sync::mpsc::channel::<BrowserCommand>(1);
+        let tick = tokio::time::timeout(
+            Duration::from_secs(5),
+            watchdog_tick(&tx, Duration::from_millis(20)),
+        )
+        .await;
+        assert_eq!(tick, Ok(true));
+    }
 
     #[test]
     fn resolve_url_passes_absolute_schemes_through() {

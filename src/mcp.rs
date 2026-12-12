@@ -89,23 +89,7 @@ impl Server {
             .send()
             .await
             .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
-        let status = resp.status();
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
-        if !status.is_success() {
-            let msg = v
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error");
-            return Err(McpError::internal_error(
-                format!("debug server returned {status}: {msg}"),
-                None,
-            ));
-        }
-        Self::refused(path, &v)?;
-        Ok(v)
+        Self::answer(path, resp).await
     }
 
     async fn http_get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, McpError> {
@@ -128,13 +112,31 @@ impl Server {
             .send()
             .await
             .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
+        Self::answer(path, resp).await
+    }
+
+    async fn http_post_expect_ok(&self, path: &str, body: Value) -> Result<(), McpError> {
+        self.http_post(path, body).await.map(|_| ())
+    }
+
+    /// Read one debug-API answer whole: the JSON on success; the engine's own
+    /// message when it answered ok:false; the status when it is not 2xx.
+    ///
+    /// Every call into the API ends here, in one place, so that no helper can
+    /// forget a refusal. Three copies of this tail existed, and a mutation
+    /// review found that dropping the check from one of them changed nothing
+    /// any test could see. Tested on a response built in memory, because no
+    /// handler answers a POST with ok:false and 200 today.
+    async fn answer(path: &str, resp: reqwest::Response) -> Result<Value, McpError> {
         let status = resp.status();
-        let v: Value = resp
-            .json()
+        let text = resp
+            .text()
             .await
             .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
         if !status.is_success() {
-            let msg = v
+            let msg = value
                 .get("error")
                 .and_then(|e| e.as_str())
                 .unwrap_or("unknown error");
@@ -143,31 +145,8 @@ impl Server {
                 None,
             ));
         }
-        Self::refused(path, &v)?;
-        Ok(v)
-    }
-
-    async fn http_post_expect_ok(&self, path: &str, body: Value) -> Result<(), McpError> {
-        let url = self.api(path).await;
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(McpError::internal_error(
-                format!("debug server returned {status}: {text}"),
-                None,
-            ));
-        }
-        if let Ok(answered) = serde_json::from_str::<Value>(&text) {
-            Self::refused(path, &answered)?;
-        }
-        Ok(())
+        Self::refused(path, &value)?;
+        Ok(value)
     }
 
     /// The debug API reports a logical failure as HTTP 200 with ok:false and
@@ -1117,5 +1096,31 @@ mod tests {
         let (status, body) = super::health_answer(Some(("wry".into(), true)), Duration::ZERO);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["connected"], json!(true));
+    }
+    /// MUT:answer-honours-refusals -- drop the refused() call from answer and
+    /// the first assertion fails: a 200 with ok:false reads as a result.
+    #[tokio::test]
+    async fn answer_turns_ok_false_into_the_engines_message() {
+        let raw = axum::http::Response::builder()
+            .status(200)
+            .body(br#"{"ok":false,"error":"no script reply within 25000 ms"}"#.to_vec())
+            .unwrap();
+        let refused = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .err()
+            .expect("ok:false must be refused");
+        assert!(
+            format!("{refused:?}").contains("evaluate: no script reply"),
+            "{refused:?}"
+        );
+
+        let raw = axum::http::Response::builder()
+            .status(200)
+            .body(br#"{"ok":true,"data":{"result":42}}"#.to_vec())
+            .unwrap();
+        let value = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .expect("ok:true is a result");
+        assert_eq!(value["data"]["result"], json!(42));
     }
 }

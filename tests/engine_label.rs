@@ -2,6 +2,10 @@
 //! what was selected. Needs no display and no browser: the boot is made to
 //! fail on purpose (Chrome is pointed at a path that does not exist).
 
+/// MUT:shared-label -- make the engine label a per-clone String again, or stop
+/// a failed boot from writing it, and /info keeps reporting the backend it
+/// selected and never "none".
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_boot_is_reported_as_none() {
     let _ = rustls::crypto::ring::default_provider().install_default();

@@ -672,6 +672,8 @@ mod tests {
 
     // MUT:script-error-reply -- drop the catch arm and a throwing script
     // would hang instead of answering.
+    // MUT:catch-arm -- keep the arm but empty it, and the assertion on what
+    // the arm answers fails.
     #[test]
     fn wrapper_reports_errors_instead_of_hanging() {
         let wrapped = wrap_script(1, "throw new Error('boom')");
