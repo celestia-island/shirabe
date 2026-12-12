@@ -58,8 +58,7 @@ seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine
 behind the HTTP API.
 
 Quelques centaines de lignes de code adaptateur contre cette ABI suffisent à
-piloter un cœur de navigateur complet ; tout ce que shirabe expose via HTTP est
-construit sur ces cinq opérations.
+piloter un cœur de navigateur complet.
 
 ## D'où provient la bibliothèque
 

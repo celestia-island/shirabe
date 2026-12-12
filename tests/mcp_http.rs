@@ -17,6 +17,13 @@ struct Server(Child);
 
 impl Server {
     fn start(token: Option<&str>) -> (Self, u16) {
+        Self::start_with(token, None)
+    }
+
+    /// `extra_hosts` sets `SHIRABE_MCP_ALLOWED_HOSTS`. `None` takes the variable
+    /// out of the child's environment, so a value inherited from the test
+    /// runner cannot admit a host nobody asked for.
+    fn start_with(token: Option<&str>, extra_hosts: Option<&str>) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -32,6 +39,14 @@ impl Server {
             .stderr(Stdio::null());
         if let Some(token) = token {
             cmd.env("SHIRABE_MCP_TOKEN", token);
+        }
+        match extra_hosts {
+            Some(hosts) => {
+                cmd.env("SHIRABE_MCP_ALLOWED_HOSTS", hosts);
+            }
+            None => {
+                cmd.env_remove("SHIRABE_MCP_ALLOWED_HOSTS");
+            }
         }
         let child = cmd.spawn().expect("spawn shirabe mcp --http");
         (Self(child), port)
@@ -208,4 +223,124 @@ fn bearer_gates_mcp_but_not_health() {
     let (status, list) = post(port, "tools/list", json!({}), 1, Some("s3cret"));
     assert_eq!(status, 200, "with the token: {list}");
     assert!(list["result"]["tools"].is_array(), "{list}");
+}
+
+/// `SHIRABE_MCP_ALLOWED_HOSTS` is the knob for reaching the face under a
+/// name other than loopback or its own address — a container's bridge IP, a
+/// node's hostname — without switching the Host check off (this engine is a
+/// browser; DNS rebinding against it is a real attack).
+///
+/// MUT:extra-hosts -- stop reading the variable in allowed_hosts_for and the
+/// first status is 403; stop applying the list at all and the third is 200.
+#[test]
+fn an_extra_allowed_host_is_admitted_and_others_are_not() {
+    let (_server, port) = Server::start_with(None, Some("engine.internal, 192.0.2.9"));
+    wait_healthy(port);
+    let body =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string();
+    let status_as = |host: &str| {
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        status_of(&exchange(port, &request).expect("the mcp face must accept the connection"))
+    };
+    assert_eq!(status_as("engine.internal"), 200);
+    assert_eq!(status_as("192.0.2.9"), 200);
+    assert_eq!(status_as("127.0.0.1"), 200, "loopback is always admitted");
+    assert_eq!(
+        status_as("evil.example"),
+        403,
+        "an unlisted Host must be refused"
+    );
+}
+
+/// One tool call exactly as the node makes it: initialize, then tools/call,
+/// each on its own connection.
+#[cfg(feature = "wry-backend")]
+fn call(port: u16, name: &str, arguments: Value) -> Value {
+    let (status, _) = post(port, "initialize", initialize(), 1, None);
+    assert_eq!(status, 200);
+    let (status, answer) = post(
+        port,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+        2,
+        None,
+    );
+    assert_eq!(status, 200, "{answer}");
+    answer
+}
+
+/// Wait until a page really answers. The browser boots in the background and
+/// WebKitGTK can take tens of seconds on a loaded host, so early calls fail
+/// for that reason alone; only a value that came from the page counts.
+#[cfg(feature = "wry-backend")]
+fn wait_for_page(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let answer = call(
+            port,
+            "browser_evaluate",
+            json!({ "function": "(() => 1)()" }),
+        );
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        if text.contains("\"result\": 1") {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the page never answered: {answer}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// A tool must not report an action that did not happen. The debug API
+/// answers a refused action with HTTP 200 and ok:false, and the wry backend
+/// refuses history navigation (WebKitGTK's history is not wired to the CDP
+/// facade), so browser_navigate_back is the one tool that always fails
+/// there. It used to answer "Navigated back" every time while the page never
+/// moved, because the tool read only the status code.
+///
+/// Needs a display: the tool has to reach a real page to be refused by it.
+/// MUT:ok-false -- let http_post_expect_ok ignore ok:false and this reads
+/// "Navigated back" again.
+#[cfg(feature = "wry-backend")]
+#[test]
+#[ignore = "needs a display; run with xvfb-run"]
+fn a_refused_action_is_an_error_not_a_success() {
+    let (_server, port) = Server::start(None);
+    wait_healthy(port);
+    wait_for_page(port);
+
+    let navigated = call(
+        port,
+        "browser_navigate",
+        json!({ "url": "data:text/html,<title>one</title>first" }),
+    );
+    assert!(navigated["error"].is_null(), "{navigated}");
+    assert!(navigated["result"]["isError"] != json!(true), "{navigated}");
+
+    let back = call(port, "browser_navigate_back", json!({}));
+    assert!(
+        back["error"].is_object(),
+        "navigate_back must report the refusal, not a success: {back}"
+    );
+    let message = back["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("Page.getNavigationHistory"),
+        "the refusal must name what the backend cannot do: {message}"
+    );
+
+    // Console output is not captured on wry, and the tool says so rather than
+    // answering an empty list that reads as a clean console.
+    let console = call(port, "browser_console_messages", json!({}));
+    let message = console["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("does not capture console output"),
+        "{console}"
+    );
 }

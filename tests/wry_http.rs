@@ -11,10 +11,36 @@
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const PORT: u16 = 3951;
+/// A loopback port nothing is listening on right now, chosen once for this
+/// binary. A fixed port made two test binaries collide whenever both ran,
+/// and any leftover server on it turned the verdict into a coin toss.
+fn port() -> u16 {
+    static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *PORT.get_or_init(|| {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    })
+}
+/// Point this test binary at a lease file of its own, so the counts it
+/// asserts are this process's and not those of whatever other shirabe is
+/// running on the machine (a concurrent reviewer's browser once turned 2/2
+/// into 0/2). Must run before the first server starts in this process.
+fn isolate_lease() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let path =
+            std::env::temp_dir().join(format!("shirabe-tabs.{}.lease.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: set once, before any server in this process reads it.
+        unsafe { std::env::set_var("SHIRABE_LEASE_FILE", path) };
+    });
+}
 
 async fn post(path: &str, body: Value) -> Value {
-    let url = format!("http://127.0.0.1:{PORT}{path}");
+    let url = format!("http://127.0.0.1:{}{path}", port());
     let raw = reqwest::Client::new()
         .post(&url)
         .timeout(Duration::from_secs(90))
@@ -28,7 +54,7 @@ async fn post(path: &str, body: Value) -> Value {
 }
 
 async fn get(path: &str) -> Value {
-    let url = format!("http://127.0.0.1:{PORT}{path}");
+    let url = format!("http://127.0.0.1:{}{path}", port());
     reqwest::Client::new()
         .get(&url)
         .timeout(Duration::from_secs(90))
@@ -58,6 +84,7 @@ const FORM: &str = "data:text/html,<title>via-http</title><input id=q><button id
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a display; run with xvfb-run"]
 async fn debug_api_drives_a_real_webview() {
+    isolate_lease();
     // shirabe builds reqwest with rustls-no-provider (see src/main.rs), so the
     // test client has to install a provider exactly like the binary does.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -70,7 +97,7 @@ async fn debug_api_drives_a_real_webview() {
             package_name: "shirabe".to_string(),
             proxy: None,
         };
-        let _ = shirabe::start_debug_server(cfg, PORT).await;
+        let _ = shirabe::start_debug_server(cfg, port()).await;
     });
 
     // The HTTP face binds before the webview exists, but WebKitGTK spawns
@@ -80,7 +107,7 @@ async fn debug_api_drives_a_real_webview() {
         // Connection refused is the normal state while the webview is still
         // coming up, so the poll must swallow it rather than panic.
         if let Ok(reply) = reqwest::Client::new()
-            .get(format!("http://127.0.0.1:{PORT}/health"))
+            .get(format!("http://127.0.0.1:{}/health", port()))
             .timeout(Duration::from_secs(5))
             .send()
             .await

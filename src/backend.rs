@@ -21,6 +21,13 @@
 //! Select a backend explicitly with `SHIRABE_BACKEND=chrome|chromium|edge|auto`
 //! (default `auto`). Whatever is chosen, [`resolve`] returns the executable
 //! path; the CDP engine then drives it uniformly.
+//!
+//! `wry` (feature `wry-backend`) is the exception to all of the above: it has
+//! no executable to resolve, because the page is a WebKitGTK webview inside
+//! this process. It is parsed here so that it can be selected and labelled
+//! like the others, and every lookup answers nothing for it — an earlier
+//! version mapped it onto Chrome's paths and would have handed a caller who
+//! asked for wry a Chrome binary.
 
 use std::path::{Path, PathBuf};
 
@@ -223,8 +230,10 @@ pub fn resolve_executable() -> Result<String, String> {
 /// Probe `$PATH` (and a handful of well-known install locations) for the first
 /// executable belonging to `backend`. Mirrors the lookup `browser_fetch` does
 /// for Chrome, generalised to the whole Chromium family.
-fn system_candidates(backend: Backend) -> Vec<PathBuf> {
-    let names: &[&str] = match backend {
+/// The executables to look for, by name: the whole Chromium family for
+/// Auto, nothing for a backend that has no executable.
+fn candidate_names(backend: Backend) -> &'static [&'static str] {
+    match backend {
         Backend::Chrome => &[
             "google-chrome",
             "google-chrome-stable",
@@ -244,7 +253,11 @@ fn system_candidates(backend: Backend) -> Vec<PathBuf> {
             "chromium",
             "microsoft-edge",
         ],
-    };
+    }
+}
+
+fn system_candidates(backend: Backend) -> Vec<PathBuf> {
+    let names = candidate_names(backend);
 
     let mut hits = Vec::new();
 
@@ -351,6 +364,7 @@ mod tests {
             ("EDGE", Backend::Edge),
             ("firefox", Backend::Firefox),
             ("SERVO", Backend::Servo),
+            ("wry", Backend::Wry),
             ("unknown", Backend::Auto),
         ] {
             unsafe { std::env::set_var("SHIRABE_BACKEND", raw) };
@@ -385,21 +399,28 @@ mod tests {
         }
     }
 
-    // MUT:auto-expands -- fold Backend::Wry into the Auto arm (an earlier
-    // version of this PR did exactly that) and Auto stops expanding to the
-    // Chromium candidates; only a clippy lint caught it then, no test did.
+    // Pure data, so the test does not depend on which browsers happen to be
+    // installed on the machine that runs it (the first version looked for
+    // google-chrome on disk and failed wherever Chrome was absent).
+    // MUT:auto-expands -- fold Backend::Wry into the Auto arm, or empty the
+    // Auto arm, and the first assertion fails; map a foreign backend back
+    // onto Chrome's well-known paths and the second one does.
     #[test]
-    fn auto_still_expands_to_the_chromium_candidates() {
-        let auto = system_candidates(Backend::Auto);
-        let names: Vec<&str> = auto
-            .iter()
-            .filter_map(|p| p.file_name()?.to_str())
-            .collect();
+    fn auto_still_expands_to_the_chrome_candidates() {
+        let auto = candidate_names(Backend::Auto);
         assert!(
-            names.contains(&"google-chrome"),
-            "Auto must expand to the Chrome candidates: {names:?}"
+            auto.contains(&"google-chrome") && auto.contains(&"microsoft-edge"),
+            "Auto must expand to the Chromium family: {auto:?}"
         );
-        // Wry has no executable and must not pretend to have one.
-        assert!(system_candidates(Backend::Wry).is_empty());
+        for foreign in [Backend::Wry, Backend::Firefox, Backend::Servo] {
+            assert!(
+                candidate_names(foreign).is_empty(),
+                "{foreign:?} has no executable"
+            );
+            assert!(
+                well_known_locations(foreign).is_empty(),
+                "{foreign:?} must not be mapped onto Chrome's paths"
+            );
+        }
     }
 }

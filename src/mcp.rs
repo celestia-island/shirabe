@@ -88,6 +88,7 @@ impl Server {
                 None,
             ));
         }
+        Self::refused(path, &v)?;
         Ok(v)
     }
 
@@ -126,10 +127,11 @@ impl Server {
                 None,
             ));
         }
+        Self::refused(path, &v)?;
         Ok(v)
     }
 
-    async fn http_post_fire_and_forget(&self, path: &str, body: Value) -> Result<(), McpError> {
+    async fn http_post_expect_ok(&self, path: &str, body: Value) -> Result<(), McpError> {
         let url = self.api(path).await;
         let resp = self
             .http
@@ -139,14 +141,38 @@ impl Server {
             .await
             .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
         let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
             return Err(McpError::internal_error(
                 format!("debug server returned {status}: {text}"),
                 None,
             ));
         }
+        if let Ok(answered) = serde_json::from_str::<Value>(&text) {
+            Self::refused(path, &answered)?;
+        }
         Ok(())
+    }
+
+    /// The debug API reports a logical failure as HTTP 200 with ok:false and
+    /// an error: a method the backend refuses, a closed browser channel, a
+    /// script that never replied. Reading only the status code turned those
+    /// into successes (with the wry backend, browser_navigate_back answered
+    /// "Navigated back" every time while the page never moved), so every call
+    /// into the API goes through this check.
+    fn refused(path: &str, answered: &Value) -> Result<(), McpError> {
+        if answered.get("ok").and_then(Value::as_bool) != Some(false) {
+            return Ok(());
+        }
+        let reason = answered
+            .get("error")
+            .map(|e| {
+                e.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.to_string())
+            })
+            .unwrap_or_else(|| "ok: false without an error".to_string());
+        Err(McpError::internal_error(format!("{path}: {reason}"), None))
     }
 
     /// Start a fresh in-process debug server on an ephemeral loopback port and
@@ -317,7 +343,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("navigate", json!({"url": args.url}))
+        self.http_post_expect_ok("navigate", json!({"url": args.url}))
             .await?;
         Ok(Self::tool_result(format!("Navigated to {}", args.url)))
     }
@@ -328,7 +354,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("back", json!({})).await?;
+        self.http_post_expect_ok("back", json!({})).await?;
         Ok(Self::tool_result("Navigated back"))
     }
 
@@ -338,7 +364,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("forward", json!({})).await?;
+        self.http_post_expect_ok("forward", json!({})).await?;
         Ok(Self::tool_result("Navigated forward"))
     }
 
@@ -522,7 +548,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("click", json!({"selector": args.target}))
+        self.http_post_expect_ok("click", json!({"selector": args.target}))
             .await?;
         Ok(Self::tool_result(format!("Clicked: {}", args.target)))
     }
@@ -534,7 +560,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget(
+        self.http_post_expect_ok(
             "type",
             json!({
                 "selector": args.target,
@@ -554,7 +580,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("press", json!({"key": args.key}))
+        self.http_post_expect_ok("press", json!({"key": args.key}))
             .await?;
         Ok(Self::tool_result(format!("Pressed: {}", args.key)))
     }
@@ -600,7 +626,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget(
+        self.http_post_expect_ok(
             "resize",
             json!({"width": args.width, "height": args.height}),
         )
@@ -883,21 +909,35 @@ type McpService = rmcp::transport::streamable_http_server::StreamableHttpService
 >;
 
 /// The Host headers the MCP face answers to: rmcp's defaults (loopback) plus
-/// the IP the face is bound to. A wildcard bind (0.0.0.0 / ::) has no single
-/// address to admit, so only the defaults apply and a caller must reach the
-/// face through one of them or through an explicitly configured host.
+/// the IP the face is bound to, plus the names in `SHIRABE_MCP_ALLOWED_HOSTS`
+/// (comma-separated). A wildcard bind (0.0.0.0 / ::) has no single address to
+/// admit, so through anything but loopback the face is reached under a
+/// configured name: a container's bridge IP, a node's own hostname. That is
+/// the knob for such a deployment — the check itself stays on, because this
+/// engine is a browser and DNS rebinding against it is a real attack.
 fn allowed_hosts_for(bind: std::net::SocketAddr) -> Vec<String> {
     use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
 
     let mut hosts = StreamableHttpServerConfig::default().allowed_hosts;
     let ip = bind.ip();
     if !ip.is_unspecified() {
-        let ip = ip.to_string();
-        if !hosts.contains(&ip) {
-            hosts.push(ip);
-        }
+        add_host(&mut hosts, &ip.to_string());
+    }
+    for host in std::env::var("SHIRABE_MCP_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+    {
+        add_host(&mut hosts, host);
     }
     hosts
+}
+
+/// Admit one more Host value unless it is blank or already listed.
+fn add_host(hosts: &mut Vec<String>, host: &str) {
+    let host = host.trim();
+    if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+        hosts.push(host.to_string());
+    }
 }
 
 #[derive(Clone)]
@@ -948,5 +988,23 @@ async fn serve_mcp(
                 .body(axum::body::Body::from("mcp request failed"))
                 .unwrap_or_default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_host;
+
+    /// MUT:extra-hosts -- stop trimming or stop de-duplicating and the list
+    /// no longer equals the admitted set (a padded or repeated entry would be
+    /// sent to rmcp, which compares Host values exactly).
+    #[test]
+    fn extra_hosts_are_trimmed_admitted_once_and_blanks_ignored() {
+        let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        add_host(&mut hosts, "browser-engine.internal");
+        add_host(&mut hosts, " 127.0.0.1 ");
+        add_host(&mut hosts, "");
+        add_host(&mut hosts, "   ");
+        assert_eq!(hosts, ["localhost", "127.0.0.1", "browser-engine.internal"]);
     }
 }

@@ -67,7 +67,31 @@ async fn serve(port: u16) {
     }
 }
 
-const PORT: u16 = 3961;
+/// Point this test binary at a lease file of its own, so the counts it
+/// asserts are this process's and not those of whatever other shirabe is
+/// running on the machine (a concurrent reviewer's browser once turned 2/2
+/// into 0/2). Must run before the first server starts in this process.
+fn isolate_lease() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let path =
+            std::env::temp_dir().join(format!("shirabe-tabs.{}.lease.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: set once, before any server in this process reads it.
+        unsafe { std::env::set_var("SHIRABE_LEASE_FILE", path) };
+    });
+}
+
+/// A loopback port nothing is listening on right now. A fixed port made two
+/// test binaries collide whenever both ran, and any leftover server on it
+/// turned the suite's verdict into a coin toss.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 
 /// Wait until the browser is connected, as /info reports it.
 async fn wait_connected(port: u16) {
@@ -92,12 +116,14 @@ async fn wait_connected(port: u16) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a display; run with xvfb-run"]
 async fn tab_lease_stays_refreshed_while_the_webview_lives() {
+    isolate_lease();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    serve(PORT).await;
-    wait_connected(PORT).await;
+    let port = free_port();
+    serve(port).await;
+    wait_connected(port).await;
     // Longer than the lease's 10 s staleness window.
     tokio::time::sleep(Duration::from_secs(13)).await;
-    let info = get(PORT, "/info").await;
+    let info = get(port, "/info").await;
     assert_eq!(info["data"]["browser_connected"], json!(true), "{info}");
     assert_eq!(
         info["data"]["tabs_used"],
@@ -105,7 +131,7 @@ async fn tab_lease_stays_refreshed_while_the_webview_lives() {
         "a live webview must still hold its tab slot: {info}"
     );
     let eval = post(
-        PORT,
+        port,
         "/evaluate",
         json!({ "expression": "(() => 6 * 7)()" }),
     )
@@ -113,36 +139,103 @@ async fn tab_lease_stays_refreshed_while_the_webview_lives() {
     assert_eq!(eval["data"]["result"], json!(42), "{eval}");
 }
 
-/// Browser.close tears the webview down for real: the next browser is a
-/// fresh one, not the same page handed back.
-///
-/// MUT:close-is-real -- make Browser.close a no-op again and the reloaded
-/// browser still carries the marker the first one set.
+/// Every teardown hands the next call a working, fresh browser: /browser/close
+/// (lazy rebuild) and /browser/restart (eager) alike, with no pause in between. A
+/// restart that reported `started: true` and left no webview was measured
+/// before the teardown was made to finish before shutdown returns.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a display; run with xvfb-run"]
-async fn browser_close_really_tears_the_webview_down() {
+async fn close_and_restart_both_hand_back_a_working_browser() {
+    isolate_lease();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    serve(PORT + 1).await;
-    wait_connected(PORT + 1).await;
-    // Leave a mark in the live page's global scope: it survives everything
-    // short of the webview being destroyed. (sessionStorage would be the
-    // tidier marker but about:blank refuses it as insecure.)
-    let set = post(PORT + 1, "/evaluate", json!({ "expression": "(() => { globalThis.__mark = 'alive'; return globalThis.__mark; })()" })).await;
-    assert_eq!(set["data"]["result"], json!("alive"), "{set}");
-    let closed = post(PORT + 1, "/browser/close", json!({})).await;
-    assert_eq!(closed["ok"], json!(true), "{closed}");
-    // The rebuild is lazy by design: no request, no browser. So the next
-    // tool call is what brings a fresh one up through ensure_browser, and it
-    // must succeed rather than answer "channel closed".
-    let read = post(
-        PORT + 1,
-        "/evaluate",
-        json!({ "expression": "(() => typeof globalThis.__mark === 'undefined' ? null : globalThis.__mark)()" }),
-    )
-    .await;
+    let port = free_port();
+    serve(port).await;
+    wait_connected(port).await;
+    // Four rounds with no pause between a teardown and the next call,
+    // alternating the two teardowns. Each round leaves a mark in the live
+    // page's global scope (it survives everything short of the webview being
+    // destroyed), tears the browser down, and at once evaluates again: the
+    // rebuild is lazy after a close and eager after a restart, and either
+    // way that call must land on a page that does not carry the old mark.
+    //
+    // MUT:close-race -- let shutdown() return before the dispatch loop has
+    // exited, or let the teardown reset the build flag after a delay rather
+    // than inside the job that destroys the webview, and a round fails with
+    // "no script reply within 25000 ms" (restart fails every time).
+    for round in 1..=4 {
+        let set = post(
+            port,
+            "/evaluate",
+            json!({ "expression": "(() => { globalThis.__mark = 'alive'; return globalThis.__mark; })()" }),
+        )
+        .await;
+        assert_eq!(
+            set["data"]["result"],
+            json!("alive"),
+            "round {round}, set: {set}"
+        );
+        if round % 2 == 1 {
+            let closed = post(port, "/browser/close", json!({})).await;
+            assert_eq!(closed["ok"], json!(true), "round {round}, close: {closed}");
+        } else {
+            let restarted = post(port, "/browser/restart", json!({})).await;
+            assert_eq!(
+                restarted["data"]["started"],
+                json!(true),
+                "round {round}, restart: {restarted}"
+            );
+        }
+        let read = post(
+            port,
+            "/evaluate",
+            json!({ "expression": "(() => typeof globalThis.__mark === 'undefined' ? null : globalThis.__mark)()" }),
+        )
+        .await;
+        assert_eq!(
+            read["ok"],
+            json!(true),
+            "round {round}: the call right after a teardown must succeed: {read}"
+        );
+        assert_eq!(
+            read["data"]["result"],
+            json!(null),
+            "round {round}: a fresh webview must not carry the old page's globals: {read}"
+        );
+    }
+    // Four browsers came and went; exactly the live one holds a slot.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let info = get(port, "/info").await;
     assert_eq!(
-        read["data"]["result"],
-        json!(null),
-        "a fresh webview must not carry the old page's storage: {read}"
+        info["data"]["tabs_used"],
+        json!(1),
+        "only the live browser may hold a tab slot: {info}"
+    );
+}
+
+/// A watchdog that outlives its browser pins the tab slot, because
+/// refresh() re-inserts a missing entry. After a close the slot is free and
+/// must stay free past the refresh tick (measured before the fix: three
+/// close/rebuild rounds and the fourth spawn answered "tab cap reached
+/// (3/3)" for good).
+///
+/// MUT:lease-pin -- give the watchdog a lease clone that outlives the
+/// dispatch loop and tabs_used is back to 1 within 2 s of the close.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn closing_a_browser_frees_its_tab_slot_for_good() {
+    isolate_lease();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let port = free_port();
+    serve(port).await;
+    wait_connected(port).await;
+    let closed = post(port, "/browser/close", json!({})).await;
+    assert_eq!(closed["ok"], json!(true), "{closed}");
+    assert_eq!(closed["data"]["tabs"]["used"], json!(0), "{closed}");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let info = get(port, "/info").await;
+    assert_eq!(
+        info["data"]["tabs_used"],
+        json!(0),
+        "the slot came back on its own: {info}"
     );
 }

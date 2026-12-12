@@ -508,7 +508,9 @@ enum BrowserCommand {
         resp: oneshot::Sender<Result<(), String>>,
     },
     /// Internal teardown: idle recycle, manual close, or crash recovery.
-    /// The dispatch loop exits on this and reaps Chrome via kill_on_drop.
+    /// The dispatch loop exits on this: the CDP path reaps Chrome through
+    /// kill_on_drop, the wry path closes its webview first (dropping the
+    /// driver alone leaves it alive in the process-wide GTK loop).
     Shutdown,
 }
 
@@ -524,9 +526,17 @@ impl BrowserHandle {
     async fn is_connected(&self) -> bool {
         *self.connected.read().await
     }
-    /// Ask the dispatch loop to exit and reap Chrome (kill_on_drop).
+    /// Ask the dispatch loop to exit, and return only once it has. The loop
+    /// is where teardown runs (Chrome is reaped by kill_on_drop there; the
+    /// wry backend closes its webview there), so a caller that starts a
+    /// replacement before it has finished hands that replacement a browser
+    /// that is still being dismantled. Measured: /browser/close followed at
+    /// once by a tool call rebuilt on the old, already-cleared webview and
+    /// then waited 25 s for a script reply. Bounded, so a loop that cannot
+    /// exit does not hang the caller; it reports disconnected either way.
     async fn shutdown(&self) {
         let _ = self.send(BrowserCommand::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.tx.closed()).await;
     }
 }
 
@@ -809,48 +819,64 @@ pub(crate) fn profile_dir_for(root: &Path, kind: OwnerKind, owner_id: &str) -> O
     Some(root.join("profiles").join(kind.as_str()).join(owner_id))
 }
 
-/// Resolve the profile directory a browser should be pinned to.
+/// How a `SHIRABE_PROFILE_DIR` value is to be read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSpec {
+    /// A directory to use as it stands.
+    Plain(PathBuf),
+    /// `<root>:<workspace|user>:<owner_id>`, resolved per owner.
+    Derived {
+        root: PathBuf,
+        kind: OwnerKind,
+        owner: String,
+    },
+}
+
+/// Read one `SHIRABE_PROFILE_DIR` value.
 ///
-/// `SHIRABE_PROFILE_DIR` accepts two spellings:
-///
-/// - a plain path: that directory is used as-is;
-/// - `<root>:<workspace|user>:<owner_id>`: the directory is derived, so the
-///   two kinds of profile can never collide and the owner id is validated
-///   before it becomes a path segment.
-///
-/// A malformed derived form is an error rather than a fallback to a shared
-/// directory: silently putting two owners on one profile would hand one
-/// owner's logins to the other.
+/// Any value with a colon is the derived form, so a mistyped one (a missing
+/// kind, an unknown kind, a missing owner) is refused rather than taken for a
+/// path: silently putting two owners on one profile would hand one owner's
+/// logins to the other. The one exception is a Windows drive letter — on
+/// Windows `C:\profiles` is a path, not a root named `C`.
+pub(crate) fn parse_profile_dir(raw: &str, windows: bool) -> Result<ProfileSpec, String> {
+    let bytes = raw.as_bytes();
+    let drive_letter =
+        windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if !raw.contains(':') || drive_letter {
+        return Ok(ProfileSpec::Plain(PathBuf::from(raw)));
+    }
+    let mut parts = raw.splitn(3, ':');
+    let root = parts.next().unwrap_or_default();
+    let kind = match parts.next() {
+        Some("workspace") => OwnerKind::Workspace,
+        Some("user") => OwnerKind::User,
+        Some(other) => {
+            return Err(format!(
+                "SHIRABE_PROFILE_DIR: unknown owner kind {other:?} (workspace | user)"
+            ));
+        }
+        None => unreachable!("a value with a colon has a first field"),
+    };
+    Ok(ProfileSpec::Derived {
+        root: PathBuf::from(root),
+        kind,
+        owner: parts.next().unwrap_or_default().to_string(),
+    })
+}
+
 pub(crate) fn profile_dir_from_env() -> Result<Option<PathBuf>, String> {
     let Some(raw) = std::env::var_os("SHIRABE_PROFILE_DIR") else {
         return Ok(None);
     };
-    let raw = raw.to_string_lossy().to_string();
-    let mut parts = raw.splitn(3, ':');
-    let root = parts.next().unwrap_or_default();
-    match (parts.next(), parts.next()) {
-        // Any value with a colon is read as the derived form, so a mistyped
-        // one (a missing kind, an unknown kind, a missing owner) is refused
-        // rather than taken for a path.
-        (Some(kind), owner) => {
-            let kind = match kind {
-                "workspace" => OwnerKind::Workspace,
-                "user" => OwnerKind::User,
-                other => {
-                    return Err(format!(
-                        "SHIRABE_PROFILE_DIR: unknown owner kind {other:?} (workspace | user)"
-                    ));
-                }
-            };
-            profile_dir_for(Path::new(root), kind, owner.unwrap_or_default())
-                .map(Some)
-                .ok_or_else(|| {
-                    "SHIRABE_PROFILE_DIR: the owner id may only use letters, digits, '_' and '-' (1..=64)"
-                        .to_string()
-                })
-        }
-        // No colon at all: a plain directory path.
-        _ => Ok(Some(PathBuf::from(raw))),
+    match parse_profile_dir(&raw.to_string_lossy(), cfg!(windows))? {
+        ProfileSpec::Plain(dir) => Ok(Some(dir)),
+        ProfileSpec::Derived { root, kind, owner } => profile_dir_for(&root, kind, &owner)
+            .map(Some)
+            .ok_or_else(|| {
+                "SHIRABE_PROFILE_DIR: the owner id may only use letters, digits, '_' and '-' (1..=64)"
+                    .to_string()
+            }),
     }
 }
 
@@ -903,7 +929,7 @@ pub(super) async fn spawn_browser(
     ) {
         drop(lease);
         return Err(
-            "SHIRABE_BACKEND=wry was requested but this build has no wry-backend feature; \\
+            "SHIRABE_BACKEND=wry was requested but this build has no wry-backend feature; \
              rebuild with --features wry-backend"
                 .to_string(),
         );
@@ -1337,7 +1363,14 @@ pub(super) async fn spawn_browser(
     let watch_tx = cmd_tx.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                // The dispatch loop dropped its receiver, so this browser is
+                // gone. A watchdog that outlives it keeps refreshing, and
+                // refresh() re-inserts a missing entry: the slot the loop
+                // just released would be pinned until the next recycle.
+                _ = watch_tx.closed() => break,
+            }
             watch_lease.refresh();
             if !idle_timeout.is_zero() && watch_activity.lock().await.elapsed() >= idle_timeout {
                 tracing::info!("Browser idle for {idle_timeout:?} — recycling");
@@ -1443,52 +1476,40 @@ async fn spawn_wry(
     *connected.write().await = true;
     tracing::info!(backend = "wry", "webview ready");
 
-    // Resource-guard watchdog: the same two duties the Chromium one has
-    // (engine.rs, "refreshes the tab-lease heartbeat every 2s"). The lease
-    // entry is evicted as stale after 10 s without a heartbeat, so a wry
-    // browser that never refreshed reported tabs_used:0 while its webview
-    // was alive — and then a sibling could take the slot.
-    let watch_lease = lease.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            watch_lease.refresh();
-        }
-    });
-
-    // Idle watchdog. 0 disables it (the documented meaning), and the expiry
-    // path must clear `connected` before it returns: every tool goes through
-    // ensure_browser, which only rebuilds a browser it sees as disconnected.
-    // Leaving it set made the first idle recycle permanent — /evaluate
-    // answered "Browser channel closed" forever while /info still reported
-    // browser_connected:true.
+    // Resource-guard watchdog, with the same duties as the Chromium one:
+    // refresh the tab-lease heartbeat every 2 s (the entry is evicted as
+    // stale after 10 s without one, so a wry browser that never refreshed
+    // reported tabs_used:0 while its webview was alive), recycle after the
+    // idle timeout (0 disables it), and stop when the dispatch loop is gone.
+    // That last duty is the one that was missing: refresh() re-inserts a
+    // missing entry, so a watchdog that outlives its browser pins the tab
+    // slot for good (measured: three close/rebuild rounds and the fourth
+    // spawn answered "tab cap reached (3/3)" every time after).
     let idle_secs: u64 = std::env::var("SHIRABE_IDLE_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(300);
-    let idle_probe = Arc::clone(&last_activity);
-    let idle_tx = cmd_tx.clone();
-    let idle_connected = Arc::clone(&connected);
+    let watch_lease = lease.clone();
+    let watch_activity = Arc::clone(&last_activity);
+    let watch_tx = cmd_tx.clone();
     tokio::spawn(async move {
-        if idle_secs == 0 {
-            return;
-        }
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let idle = idle_probe.lock().await.elapsed();
-            if idle >= Duration::from_secs(idle_secs) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = watch_tx.closed() => break,
+            }
+            watch_lease.refresh();
+            if idle_secs != 0
+                && watch_activity.lock().await.elapsed() >= Duration::from_secs(idle_secs)
+            {
                 tracing::info!(idle_secs, "idle timeout — closing the webview");
-                let _ = idle_tx.send(BrowserCommand::Shutdown).await;
-                // The dispatch loop may be mid-command; give it a moment to
-                // observe Shutdown and exit, then mark it gone either way so a
-                // later request can rebuild.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                *idle_connected.write().await = false;
+                let _ = watch_tx.send(BrowserCommand::Shutdown).await;
                 break;
             }
         }
     });
 
+    let loop_connected = Arc::clone(&connected);
     tokio::spawn(async move {
         let driver = std::sync::Arc::new(PageDriver::Wry(std::sync::Arc::new(driver)));
         while let Some(cmd) = cmd_rx.recv().await {
@@ -1509,6 +1530,12 @@ async fn spawn_wry(
         }
         drop(driver);
         drop(lease);
+        // Mark the browser gone from the loop itself, not from a timer: every
+        // tool goes through ensure_browser, which only rebuilds a browser it
+        // sees as disconnected, so a flag left set after an idle recycle made
+        // that recycle permanent (measured: /evaluate answered "Browser channel
+        // closed" forever while /info still said browser_connected:true).
+        *loop_connected.write().await = false;
     });
 
     Ok(BrowserHandle {
@@ -3395,6 +3422,15 @@ async fn console_handler(
     State(state): State<DebugState>,
     Query(params): Query<ConsoleQueryParams>,
 ) -> impl IntoResponse {
+    // Only the CDP backends feed this buffer: console and exception entries
+    // arrive as websocket events. The wry backend has no event channel, so an
+    // empty buffer there means "not captured", not "nothing was logged" —
+    // answer that instead of an empty list that reads as a clean console.
+    if state.engine_label() == "wry" {
+        return ResponseJson(ApiResponse::err(
+            "the wry backend does not capture console output; hook console.* with /evaluate and read it back",
+        ));
+    }
     let entries = state.console_log.read().await;
     let mut filtered: Vec<ConsoleEntry> = entries
         .iter()
@@ -3844,8 +3880,8 @@ async fn await_op<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OwnerKind, png_dimensions_from_base64, profile_dir_for, profile_dir_from_env, resolve_url,
-        valid_owner_id,
+        OwnerKind, ProfileSpec, parse_profile_dir, png_dimensions_from_base64, profile_dir_for,
+        profile_dir_from_env, resolve_url, valid_owner_id,
     };
     use std::path::{Path, PathBuf};
 
@@ -3910,6 +3946,36 @@ mod tests {
         );
     }
 
+    /// A Windows drive letter is the one colon that begins a path rather than
+    /// the derived form. The first version read `C:\profiles` as a root named
+    /// `C` with an unknown kind and refused it, which left the profile policy
+    /// unusable on the one platform it was first asked for.
+    ///
+    /// MUT:drive-letter -- drop the Windows exception and the first assertion
+    /// fails; apply it on every platform and the third one does.
+    #[test]
+    fn profile_env_keeps_a_windows_drive_letter_as_a_path() {
+        for raw in ["C:\\profiles", "d:/Users/me/AppData/Local/shirabe"] {
+            assert_eq!(
+                parse_profile_dir(raw, true),
+                Ok(ProfileSpec::Plain(PathBuf::from(raw))),
+                "{raw}"
+            );
+        }
+        // Elsewhere the same text is not a drive path: a colon is still the
+        // derived form, and this one names an unknown kind.
+        assert!(parse_profile_dir("C:\\profiles", false).is_err());
+        // The exception is exactly one letter, so a word before the colon is
+        // still a root.
+        assert_eq!(
+            parse_profile_dir("/data:workspace:team-1", true),
+            Ok(ProfileSpec::Derived {
+                root: PathBuf::from("/data"),
+                kind: OwnerKind::Workspace,
+                owner: "team-1".to_string(),
+            })
+        );
+    }
     // MUT:profile-split -- make both kinds resolve to the same directory and
     // this test goes red.
     #[test]

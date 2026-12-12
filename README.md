@@ -97,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
 
 ## Backends & zero-config resolution
 
-Pick a backend with `SHIRABE_BACKEND=chrome|chromium|edge|firefox|servo|auto`
+Pick a backend with `SHIRABE_BACKEND=chrome|chromium|edge|firefox|servo|wry|auto`
 (default `auto`). The **Chromium family** (Chrome / Chromium / Edge) is driven
 in-process through our own CDP engine; **Firefox** and **Servo** take a
 different path — their cores are built by the browser vendors and shipped as
@@ -113,6 +113,17 @@ shirabe resolves it in this order:
 4. **Runtime fetch** (the `runtime-fetch` feature) — download the pinned build
    into the shared cache.
 
+**`wry`** (feature `wry-backend`, Linux) needs none of that: the page is a
+WebKitGTK webview inside the shirabe process, so there is no executable to
+resolve, fetch or kill. It exists for hosts that have no Chromium binary — a
+container with a virtual display, a node that runs the browser as a service.
+Under it the page-level operations are real (navigate, evaluate, DOM, snapshot,
+screenshot, resize, close) and the rest is refused by name (`Input.*` for
+click / type / press-key, history navigation, element and full-page captures),
+because WebKitGTK does not expose them through the CDP facade the engine
+speaks. A build without the feature refuses `SHIRABE_BACKEND=wry` outright
+rather than falling back to a Chromium.
+
 Download knobs (build time and runtime alike):
 
 | Env | Purpose |
@@ -123,7 +134,7 @@ Download knobs (build time and runtime alike):
 | `SHIRABE_DOWNLOAD_PROXY` | Route the download through `http://` / `https://` / `socks5://` proxy. |
 | `SHIRABE_DOWNLOAD_TIMEOUT_SECS` | Per-request timeout (default 600). |
 | `SHIRABE_SKIP_BROWSER_FETCH` | Skip both build-time and runtime downloads. |
-| `SHIRABE_BACKEND` | Which Chromium-family backend to drive. |
+| `SHIRABE_BACKEND` | Which page backend to drive (see above). |
 
 ## Shipping native libraries with your product
 
@@ -170,7 +181,7 @@ print!("{}", render_bundle_report(&report));
 | `GET`  | `/dom` | Query the DOM |
 | `GET`  | `/a11y` | Accessibility tree |
 | `POST` | `/batch` | Batch operations |
-| `POST` | `/browser/close` | Kill the browser, release its tab slot |
+| `POST` | `/browser/close` | Tear the browser down (kills Chrome, or closes the webview) and release its tab slot; the next call rebuilds it lazily |
 | `POST` | `/browser/restart` | Restart the browser (`{"override": true}` exceeds the tab cap) |
 
 …plus console, network and websocket capture endpoints for full control.
@@ -190,10 +201,14 @@ the MCP server's env configuration — but the defaults are deliberately strict:
 | `SHIRABE_FPS_CAP` | `15` | `requestAnimationFrame` throttled to this many callbacks/sec on every page. `0` disables. |
 | `SHIRABE_DISABLE_PERF_LOCKS` | unset | `1` / `true` turns the memory ceiling and fps cap off in one go. |
 | `SHIRABE_LEASE_FILE` | temp dir | Location of the tab-lease heartbeat file (mainly for tests). |
+| `SHIRABE_PROFILE_DIR` | unset | A directory the browser keeps its profile in. A value with a colon is read as `<root>:<workspace|user>:<owner_id>` and resolved to `<root>/profiles/<kind>/<owner_id>`, so two owners never share logins; a mistyped value is refused rather than taken for a path. |
 
 Recycling always prefers a graceful `Browser.close` on the browser-level
 devtools socket, so the whole Chromium process tree exits — killing only the
-main process would orphan its renderer/gpu/network children on Windows.
+main process would orphan its renderer/gpu/network children on Windows. Under
+`wry` the webview is closed in the process-wide GTK loop, which dropping the
+driver alone would leave alive; the memory ceiling and the fps cap have no
+counterpart there and are not applied.
 
 ## MCP server
 
@@ -203,8 +218,18 @@ to launch) and exposes its operations to AI coding assistants over the Model
 Context Protocol:
 
 ```bash
-shirabe mcp
+shirabe mcp                       # stdio, for an MCP client on the same machine
+shirabe mcp --http 0.0.0.0:3908   # stateless streamable HTTP, for a node that dials it
 ```
+
+`--http` is how a browser inside a container is reached from outside it. The
+face is stateless by design — one JSON answer per POST, no session, no event
+stream — because its caller sends independent requests and keeps no session.
+Set `SHIRABE_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`
+(`GET /health` stays public). The Host check stays on: loopback and the bound
+address are admitted, and `SHIRABE_MCP_ALLOWED_HOSTS` (comma-separated) admits
+further names. A tool reports a refused action as an error naming what the
+backend cannot do; it never reports an action that did not happen.
 
 The server advertises fourteen browser tools — `browser_navigate`,
 `browser_navigate_back`, `browser_navigate_forward`, `browser_snapshot`,

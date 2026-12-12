@@ -58,8 +58,7 @@ seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine
 behind the HTTP API.
 
 この ABI に対する数百行のアダプターコードがあれば、ブラウザコア全体を駆動する
-のに十分です。shirabe が HTTP 経由で公開するすべての機能は、これら 5 つの操作
-の上に構築されています。
+のに十分です。
 
 ## ライブラリの入手先
 

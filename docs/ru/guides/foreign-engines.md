@@ -58,8 +58,7 @@ seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine
 behind the HTTP API.
 
 Нескольких сотен строк кода адаптера под этот ABI достаточно для управления целым
-ядром браузера; всё, что shirabe предоставляет через HTTP, построено на этих пяти
-операциях.
+ядром браузера.
 
 ## Откуда берётся библиотека
 

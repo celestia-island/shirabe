@@ -54,8 +54,7 @@ with the `wry-backend` feature, a WebKitGTK webview through the `PageDriver`
 seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine 
 behind the HTTP API.
 
-针对此 ABI 的几百行适配器代码就足以驱动整个浏览器核心；shirabe 通过 HTTP 暴露
-的所有功能都建立在这五个操作之上。
+针对此 ABI 的几百行适配器代码就足以驱动整个浏览器核心。
 
 ## 库的来源
 

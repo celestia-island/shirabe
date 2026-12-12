@@ -407,18 +407,35 @@ impl WryDriver {
 
     /// Drop the webview on the GTK thread and mark the loop as not built, so
     /// the next `WryDriver::new` creates a fresh one instead of reusing this.
+    ///
+    /// Both halves happen in ONE main-thread callback, and the function
+    /// returns only once that callback has run. They used to be split by a
+    /// 100 ms sleep, and a driver constructed inside that window read the
+    /// flag as still built, skipped the build, and evaluated against the
+    /// webview that had just been destroyed (measured: "no script reply
+    /// within 25000 ms"). Builds run on this same thread, so the main loop
+    /// serialises this against them and none can interleave between the two
+    /// halves.
     async fn close(&self) {
-        on_main(|| {
-            INSTANCES.with_borrow_mut(|instances| {
-                instances.clear();
-            });
-        });
-        // Let the idle callback run before the caller asks for a rebuild.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Some(Ok(handle)) = LOOP.get() {
-            if let Ok(mut built) = handle.built.lock() {
-                *built = false;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        on_main(move || {
+            INSTANCES.with_borrow_mut(|instances| instances.clear());
+            if let Some(Ok(handle)) = LOOP.get() {
+                // try_lock: a driver holding the flag is mid-build on this
+                // very thread, and blocking here would deadlock that build.
+                if let Ok(mut built) = handle.built.try_lock() {
+                    *built = false;
+                }
             }
+            let _ = done_tx.send(());
+        });
+        // Bounded: without a running main loop the callback never runs, and
+        // the caller (the dispatch loop, during shutdown) must still exit.
+        if tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the GTK thread did not acknowledge the webview teardown");
         }
     }
 

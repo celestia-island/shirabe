@@ -55,8 +55,7 @@ with the `wry-backend` feature, a WebKitGTK webview through the `PageDriver`
 seam. Selecting `SHIRABE_BACKEND=firefox` or `servo` does not yet put an engine 
 behind the HTTP API.
 
-بضع مئات من أسطر كود المحوّل مقابل هذا الـ ABI تكفي لتشغيل نواة متصفح كاملة؛
-كل ما يعرضه shirabe عبر HTTP مبني على هذه العمليات الخمس.
+بضع مئات من أسطر كود المحوّل مقابل هذا الـ ABI تكفي لتشغيل نواة متصفح كاملة.
 
 ## من أين تأتي المكتبة
 
