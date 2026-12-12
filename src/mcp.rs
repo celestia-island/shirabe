@@ -49,15 +49,28 @@ impl Server {
         format!("{base}/{path}")
     }
 
+    /// The debug API's base URL, waited for.
+    ///
+    /// The MCP face binds before the debug server behind it has been seen
+    /// healthy, and a call landing in that window — a second or so: a
+    /// container smoke sent its first page call 1.2 s after start and hit it —
+    /// used to fail with "not running" as though the engine were down for
+    /// good. It is a transient state, so it is waited for here, bounded.
     async fn ensure_up(&self) -> Result<String, McpError> {
-        let url = self.base_url.read().await.clone();
-        if url.is_empty() {
-            return Err(McpError::internal_error(
-                "Browser engine is not running. Try running the `init` tool first to bootstrap the browser — this may download a pinned Chromium build on first use.",
-                None,
-            ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = self.base_url.read().await.clone();
+            if !url.is_empty() {
+                return Ok(url);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(McpError::internal_error(
+                    "Browser engine is not running. Try running the `init` tool first to bootstrap the browser — this may download a pinned Chromium build on first use.",
+                    None,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(url)
     }
 
     /// What the debug API reports the engine is, or None while that server is
@@ -1054,6 +1067,7 @@ async fn serve_mcp(
 mod tests {
     use super::add_host;
     use serde_json::json;
+    use std::time::Duration;
 
     /// MUT:extra-hosts -- stop trimming or stop de-duplicating and the list
     /// no longer equals the admitted set (a padded or repeated entry would be
@@ -1122,5 +1136,41 @@ mod tests {
             .await
             .expect("ok:true is a result");
         assert_eq!(value["data"]["result"], json!(42));
+    }
+    /// MUT:ensure-up-waits -- answer "not running" as soon as the URL is
+    /// unpublished and the first half fails: the URL is published 300 ms in.
+    #[tokio::test]
+    async fn ensure_up_waits_for_a_debug_server_that_is_still_starting() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        let base_url = Arc::new(RwLock::new(String::new()));
+        let server = super::Server {
+            base_url: Arc::clone(&base_url),
+            http: reqwest::Client::new(),
+        };
+        let publisher = Arc::clone(&base_url);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            *publisher.write().await = "http://127.0.0.1:1".to_string();
+        });
+        let url = tokio::time::timeout(Duration::from_secs(5), server.ensure_up())
+            .await
+            .expect("bounded")
+            .expect("published in time");
+        assert_eq!(url, "http://127.0.0.1:1");
+
+        // And when nothing ever publishes: the answer is an error, not a hang.
+        let dead = super::Server {
+            base_url: Arc::new(RwLock::new(String::new())),
+            http: reqwest::Client::new(),
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), dead.ensure_up()).await;
+        assert!(
+            waited.is_ok() && waited.unwrap().is_err(),
+            "an error after the wait"
+        );
     }
 }
