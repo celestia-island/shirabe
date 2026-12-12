@@ -24,6 +24,15 @@ impl Server {
     /// out of the child's environment, so a value inherited from the test
     /// runner cannot admit a host nobody asked for.
     fn start_with(token: Option<&str>, extra_hosts: Option<&str>) -> (Self, u16) {
+        Self::start_with_env(token, extra_hosts, &[])
+    }
+
+    /// With further environment variables for the child.
+    fn start_with_env(
+        token: Option<&str>,
+        extra_hosts: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> (Self, u16) {
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -47,6 +56,9 @@ impl Server {
             None => {
                 cmd.env_remove("SHIRABE_MCP_ALLOWED_HOSTS");
             }
+        }
+        for (name, value) in env {
+            cmd.env(name, value);
         }
         let child = cmd.spawn().expect("spawn shirabe mcp --http");
         (Self(child), port)
@@ -291,6 +303,36 @@ fn an_extra_allowed_host_is_admitted_and_others_are_not() {
     );
 }
 
+/// The one failure class that never heals by itself — a profile directory
+/// the policy refuses — has to reach /health like any other: 503, engine
+/// "none". It did not: the spawn returned from that check before the engine
+/// label was touched, so an engine that could never start a browser answered
+/// 200 "ok" for good (found by a reviewer who set exactly this variable).
+///
+/// MUT:label-on-early-return -- let the profile check return before
+/// spawn_with_guard sets the label, and this reads 200 for the full minute.
+#[test]
+fn health_reports_a_refused_profile_directory() {
+    let (_server, port) =
+        Server::start_with_env(None, None, &[("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner")]);
+    wait_face(port, None);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, report) = health_body(port);
+        if status == 503 {
+            assert_eq!(report["engine"], json!("none"), "{report}");
+            assert_eq!(report["status"], json!("unavailable"), "{report}");
+            return;
+        }
+        assert!(status == 200, "unexpected health status {status}: {report}");
+        assert!(
+            Instant::now() < deadline,
+            "health never reported the refused profile: {report}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// One tool call exactly as the node makes it: initialize, then tools/call,
 /// each on its own connection.
 #[cfg(feature = "wry-backend")]
@@ -357,6 +399,7 @@ fn a_refused_action_is_an_error_not_a_success() {
     assert_eq!(status, 200, "{report}");
     assert_eq!(report["status"], json!("ok"), "{report}");
     assert_eq!(report["engine"], json!("wry"), "{report}");
+    assert_eq!(report["connected"], json!(true), "{report}");
 
     let navigated = call(
         port,

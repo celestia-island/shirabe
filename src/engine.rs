@@ -837,17 +837,28 @@ pub(crate) enum ProfileSpec {
 /// Any value with a colon is the derived form, so a mistyped one (a missing
 /// kind, an unknown kind, a missing owner) is refused rather than taken for a
 /// path: silently putting two owners on one profile would hand one owner's
-/// logins to the other. The one exception is a Windows drive letter — on
-/// Windows `C:\profiles` is a path, not a root named `C`.
+/// logins to the other. The one exception is a Windows drive letter, and it is
+/// only a prefix: `C:\profiles` is a path (not a root named `C`), while
+/// `C:\data:workspace:team-1` is the derived form with the root `C:\data`.
 pub(crate) fn parse_profile_dir(raw: &str, windows: bool) -> Result<ProfileSpec, String> {
     let bytes = raw.as_bytes();
-    let drive_letter =
-        windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if !raw.contains(':') || drive_letter {
+    // A drive letter is a prefix, not a statement about the rest: after it the
+    // value is read exactly like any other. So C:\profiles is a path, and
+    // C:\data:workspace:team-1 is the derived form with the root C:\data. (The
+    // first version exempted the whole value, which silently dropped the
+    // per-owner split for every Windows root that was not a UNC path.)
+    let drive = windows && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let (prefix, rest) = if drive {
+        let (head, tail) = raw.split_at(2);
+        (head, tail)
+    } else {
+        ("", raw)
+    };
+    if !rest.contains(':') {
         return Ok(ProfileSpec::Plain(PathBuf::from(raw)));
     }
-    let mut parts = raw.splitn(3, ':');
-    let root = parts.next().unwrap_or_default();
+    let mut parts = rest.splitn(3, ':');
+    let root = format!("{prefix}{}", parts.next().unwrap_or_default());
     let kind = match parts.next() {
         Some("workspace") => OwnerKind::Workspace,
         Some("user") => OwnerKind::User,
@@ -1466,6 +1477,11 @@ async fn spawn_wry(
     lease: TabLease,
     base_url: String,
 ) -> Result<BrowserHandle, String> {
+    if opts.proxy.is_some() {
+        tracing::warn!(
+            "a proxy was requested, but the wry backend does not apply one: its pages go out directly"
+        );
+    }
     let viewport = (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H);
     let driver = crate::wry_backend::WryDriver::new(crate::wry_backend::WryOptions {
         viewport: Some(viewport),
@@ -2869,9 +2885,25 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
 
 // ── browser lifecycle guard ────────────────────────────────────────────────
 
-/// Spawn a browser under the tab-cap lease, recording failures on `state`.
-/// Bounded to 45s like the boot path.
+/// One spawn attempt, and then the engine label is made to follow its outcome
+/// — from here, so that no early return inside the attempt can skip it. One
+/// did: a SHIRABE_PROFILE_DIR the policy refuses returned before the label was
+/// touched, and the MCP face's /health then called an engine that could
+/// never start a browser healthy, for good.
 async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
+    let spawned = spawn_attempt(state, tab_override).await;
+    state.set_engine_label(if spawned.is_some() {
+        active_backend_label()
+    } else {
+        "none".to_string()
+    });
+    spawned
+}
+
+/// Spawn a browser under the tab-cap lease, recording failures on `state`.
+/// Bounded to 45s like the boot path. Returns without touching the engine
+/// label: spawn_with_guard does that, for every way out of here.
+async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
     // Opt-in: the default stays scratch-and-gone so nothing changes for
     // callers that never asked for a persistent profile. A malformed value is
     // an error, never a fallback to a shared directory.
@@ -2888,7 +2920,7 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
         tab_override,
         profile_dir,
     };
-    let spawned = match tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(45),
         spawn_browser(
             state.base_url.clone(),
@@ -2917,19 +2949,7 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
                 Some("browser spawn timed out after 45s".to_string());
             None
         }
-    };
-    // The label follows what happened, on every spawn path (boot, lazy
-    // restart, manual restart): the backend's name after a success, "none"
-    // after a failure. It used to be set by the boot task alone, which left
-    // it "none" for good after a failed boot followed by a successful lazy
-    // restart — and the MCP face's /health reads it to say whether a browser
-    // can be had at all.
-    state.set_engine_label(if spawned.is_some() {
-        active_backend_label()
-    } else {
-        "none".to_string()
-    });
-    spawned
+    }
 }
 
 /// Return the live browser, lazily restarting it when it is missing or dead
@@ -3996,6 +4016,17 @@ mod tests {
             parse_profile_dir("/data:workspace:team-1", true),
             Ok(ProfileSpec::Derived {
                 root: PathBuf::from("/data"),
+                kind: OwnerKind::Workspace,
+                owner: "team-1".to_string(),
+            })
+        );
+        // The exception is a prefix, not a way out of the derived form.
+        // MUT:drive-prefix -- exempt the whole value again and this reads the
+        // derived form as one plain path.
+        assert_eq!(
+            parse_profile_dir("C:\\data:workspace:team-1", true),
+            Ok(ProfileSpec::Derived {
+                root: PathBuf::from("C:\\data"),
                 kind: OwnerKind::Workspace,
                 owner: "team-1".to_string(),
             })

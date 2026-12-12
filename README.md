@@ -201,14 +201,16 @@ the MCP server's env configuration — but the defaults are deliberately strict:
 | `SHIRABE_FPS_CAP` | `15` | `requestAnimationFrame` throttled to this many callbacks/sec on every page. `0` disables. |
 | `SHIRABE_DISABLE_PERF_LOCKS` | unset | `1` / `true` turns the memory ceiling and fps cap off in one go. |
 | `SHIRABE_LEASE_FILE` | temp dir | Location of the tab-lease heartbeat file (mainly for tests). |
-| `SHIRABE_PROFILE_DIR` | unset | A directory the browser keeps its profile in. A value with a colon is read as `<root>:<workspace|user>:<owner_id>` and resolved to `<root>/profiles/<kind>/<owner_id>`, so two owners never share logins; a mistyped value is refused rather than taken for a path. |
+| `SHIRABE_PROFILE_DIR` | unset | A directory the browser keeps its profile in. A value with a colon is read as `<root>:<workspace|user>:<owner_id>` (a leading Windows drive letter is part of the root) and resolved to `<root>/profiles/<kind>/<owner_id>`, so two owners never share logins; a mistyped value is refused rather than taken for a path. |
 
 Recycling always prefers a graceful `Browser.close` on the browser-level
 devtools socket, so the whole Chromium process tree exits — killing only the
 main process would orphan its renderer/gpu/network children on Windows. Under
 `wry` the webview is closed in the process-wide GTK loop, which dropping the
 driver alone would leave alive; the memory ceiling and the fps cap have no
-counterpart there and are not applied.
+counterpart there and are not applied, and neither is `--proxy` — the wry
+backend opens its pages directly and says so in its log when one was asked
+for.
 
 ## MCP server
 
@@ -226,9 +228,11 @@ shirabe mcp --http 0.0.0.0:3908   # stateless streamable HTTP, for a node that d
 face is stateless by design — one JSON answer per POST, no session, no event
 stream — because its caller sends independent requests and keeps no session.
 Set `SHIRABE_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`.
-`GET /health` stays public, and says what became of the browser: 200 while it
-is up or still coming up, 503 once an attempt to start it has failed, so a
-health check does not call a dead engine healthy. The Host check stays on:
+`GET /health` stays public, and says what became of the browser: 503 once an
+attempt to start it has failed, 200 otherwise, with `connected` telling an
+engine that is up from one that is idle (recycled, and rebuilt by the next
+call). So a health check neither calls a dead engine healthy nor wakes an
+idle one. The Host check stays on:
 loopback and the bound address are admitted, and `SHIRABE_MCP_ALLOWED_HOSTS`
 (comma-separated) admits further names. A tool reports a refused action as an
 error naming what the backend cannot do; it never reports an action that did

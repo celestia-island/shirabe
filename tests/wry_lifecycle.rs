@@ -1,5 +1,6 @@
 //! Lifecycle of the wry backend as the debug API drives it: the tab lease
-//! stays refreshed, and Browser.close really tears the webview down. Each of
+//! stays refreshed, teardowns hand back a working browser, an idle browser is
+//! rebuilt by the next call, and calls during boot share one browser. Each of
 //! these was a measured defect before it was a test. Needs a display (Xvfb),
 //! so it is ignored by default:
 //!
@@ -93,6 +94,22 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Make sure no webview exists before a test starts. The wry driver is a
+/// process-wide singleton: a webview left behind by an earlier test in this
+/// binary is handed to the next spawn, which then has no boot phase at all —
+/// and one of these tests is about that phase. (A reviewer noted that, run
+/// after a test that ended with a live webview, it proved nothing.)
+async fn teardown_webview() {
+    let driver = shirabe::wry_backend::WryDriver::new(shirabe::wry_backend::WryOptions {
+        viewport: Some((1280, 720)),
+        profile_dir: None,
+        user_agent: None,
+        url: None,
+    })
+    .expect("the process-wide driver");
+    let _ = driver.command("Browser.close", json!({})).await;
+}
+
 /// Wait until the browser is connected, as /info reports it.
 async fn wait_connected(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -117,6 +134,7 @@ async fn wait_connected(port: u16) {
 #[ignore = "needs a display; run with xvfb-run"]
 async fn tab_lease_stays_refreshed_while_the_webview_lives() {
     isolate_lease();
+    teardown_webview().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_port();
     serve(port).await;
@@ -147,6 +165,7 @@ async fn tab_lease_stays_refreshed_while_the_webview_lives() {
 #[ignore = "needs a display; run with xvfb-run"]
 async fn close_and_restart_both_hand_back_a_working_browser() {
     isolate_lease();
+    teardown_webview().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_port();
     serve(port).await;
@@ -224,6 +243,7 @@ async fn close_and_restart_both_hand_back_a_working_browser() {
 #[ignore = "needs a display; run with xvfb-run"]
 async fn closing_a_browser_frees_its_tab_slot_for_good() {
     isolate_lease();
+    teardown_webview().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_port();
     serve(port).await;
@@ -255,6 +275,7 @@ async fn closing_a_browser_frees_its_tab_slot_for_good() {
 #[ignore = "needs a display; run with xvfb-run"]
 async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     isolate_lease();
+    teardown_webview().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     // Restored when the scope ends however it ends: a test that panicked with
     // the variable still set recycled every later browser in the binary after
@@ -321,6 +342,7 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
 #[ignore = "needs a display; run with xvfb-run"]
 async fn calls_during_boot_wait_for_one_browser() {
     isolate_lease();
+    teardown_webview().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let port = free_port();
     // /health answers before the browser is up; the calls below land in

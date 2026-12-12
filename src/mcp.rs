@@ -66,13 +66,14 @@ impl Server {
     /// Asks /engine, not /info: /info queries the browser for its viewport,
     /// which counts as activity, so a health check built on it would keep an
     /// idle browser from ever being recycled.
-    async fn engine_label(&self) -> Option<String> {
+    async fn engine_state(&self) -> Option<(String, bool)> {
         let report = self.http_get("engine", &[]).await.ok()?;
-        report
-            .get("data")?
-            .get("engine")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        let data = report.get("data")?;
+        let engine = data.get("engine").and_then(Value::as_str)?;
+        Some((
+            engine.to_string(),
+            data.get("connected").and_then(Value::as_bool)?,
+        ))
     }
 
     fn tool_result(text: impl Into<String>) -> CallToolResult {
@@ -703,7 +704,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Close the headless browser, killing its Chrome process and releasing its tab slot (SHIRABE_MAX_TABS, default 3) for other sessions. The next browser tool call lazily restarts a fresh browser; use `init` for explicit boot control."
+        description = "Close the headless browser and release its tab slot (SHIRABE_MAX_TABS, default 3) for other sessions. The next browser tool call lazily restarts a fresh browser; use `init` for explicit boot control."
     )]
     async fn browser_close(
         &self,
@@ -913,6 +914,7 @@ async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
         .with_state(McpState {
             mcp,
             probe,
+            since: std::time::Instant::now(),
             token: std::env::var("SHIRABE_MCP_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
@@ -965,40 +967,62 @@ struct McpState {
     mcp: McpService,
     /// Asks the debug API what became of the browser; never wakes it.
     probe: Server,
+    /// When the face came up, for the bound on "starting".
+    since: std::time::Instant,
     token: Option<String>,
 }
 
-/// Liveness of the face, and what became of the browser.
+/// How long the face tolerates the debug server not answering before it
+/// reports itself unavailable. That server binds within milliseconds of the
+/// face; if it has not answered after this, something is wrong, and
+/// "starting" would otherwise be the answer forever.
+const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
+
+/// What /health says, decided from two facts so that it can be tested with
+/// no server at all: what the debug API reports (None while it does not
+/// answer) and how long the face has been up.
 ///
 /// tools/list answers with no browser at all, so a probe that stops there
 /// calls a dead engine healthy: measured, a container whose webview had
 /// panicked at boot still passed an initialize + tools/list smoke. So the
-/// answer carries the engine: its name while it is up or still coming up, and
-/// "none" once an attempt to start it has failed, which is a 503 — a health
-/// check then reads unhealthy instead of "up because the listener is fine".
-/// An idle engine that was recycled on purpose is not "none" (nothing has
-/// failed), so this never wakes one.
+/// answer carries the engine. "none" means an attempt to start the browser
+/// has failed, and that is a 503 — a health check then reads unhealthy
+/// instead of "up because the listener is fine". An engine that was
+/// recycled for idling is down but has not failed: 200, with connected
+/// false, and nothing here wakes it.
+fn health_answer(
+    engine: Option<(String, bool)>,
+    face_age: Duration,
+) -> (axum::http::StatusCode, Value) {
+    use axum::http::StatusCode;
+
+    match engine {
+        None if face_age < DEBUG_SERVER_START_BUDGET => (
+            StatusCode::OK,
+            json!({ "status": "starting", "engine": null, "connected": false }),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "engine": null, "connected": false }),
+        ),
+        Some((label, _)) if label == "none" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "engine": "none", "connected": false }),
+        ),
+        Some((label, connected)) => (
+            StatusCode::OK,
+            json!({ "status": "ok", "engine": label, "connected": connected }),
+        ),
+    }
+}
+
 async fn health(
     axum::extract::State(state): axum::extract::State<McpState>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
-    let (status, body) = match state.probe.engine_label().await {
-        // The debug server has not answered yet: it is still binding, or the
-        // browser is still coming up. Not a failure.
-        None => (
-            axum::http::StatusCode::OK,
-            json!({ "status": "starting", "engine": null }),
-        ),
-        Some(label) if label == "none" => (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "status": "unavailable", "engine": "none" }),
-        ),
-        Some(label) => (
-            axum::http::StatusCode::OK,
-            json!({ "status": "ok", "engine": label }),
-        ),
-    };
+    let engine = state.probe.engine_state().await;
+    let (status, body) = health_answer(engine, state.since.elapsed());
     (status, axum::Json(body)).into_response()
 }
 
@@ -1050,6 +1074,7 @@ async fn serve_mcp(
 #[cfg(test)]
 mod tests {
     use super::add_host;
+    use serde_json::json;
 
     /// MUT:extra-hosts -- stop trimming or stop de-duplicating and the list
     /// no longer equals the admitted set (a padded or repeated entry would be
@@ -1062,5 +1087,35 @@ mod tests {
         add_host(&mut hosts, "");
         add_host(&mut hosts, "   ");
         assert_eq!(hosts, ["localhost", "127.0.0.1", "browser-engine.internal"]);
+    }
+    /// The four answers /health can give, with no server involved.
+    ///
+    /// MUT:health-answer -- return 200 for a failed engine, or keep saying
+    /// starting forever, and the second or the first assertion fails.
+    #[test]
+    fn health_answer_names_every_state_it_can_report() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let (status, body) = super::health_answer(None, Duration::from_secs(1));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        let (status, body) = super::health_answer(None, super::DEBUG_SERVER_START_BUDGET);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("unavailable"));
+
+        let (status, body) = super::health_answer(Some(("none".into(), false)), Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["engine"], json!("none"));
+
+        // Idle: down, not failed — healthy, and it says the browser is down.
+        let (status, body) = super::health_answer(Some(("wry".into(), false)), Duration::ZERO);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["connected"], json!(false));
+
+        let (status, body) = super::health_answer(Some(("wry".into(), true)), Duration::ZERO);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["connected"], json!(true));
     }
 }
