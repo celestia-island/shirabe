@@ -632,9 +632,12 @@ mod tests {
     #[test]
     fn wrapper_posts_through_the_registered_channel() {
         let wrapped = wrap_script(7, "return 1;");
+        // Spelled out, not a substring: a wrapper naming a channel
+        // "shirabe_renamed" still contains "shirabe" and would pass a
+        // substring check while posting to a channel nobody registered.
         assert!(
-            wrapped.contains(REPLY_CHANNEL),
-            "the wrapper must name the registered channel: {wrapped}"
+            wrapped.contains(&format!("messageHandlers['{REPLY_CHANNEL}']",)),
+            "the wrapper must name the registered channel exactly: {wrapped}"
         );
         assert!(
             wrapped.contains("messageHandlers"),
@@ -655,8 +658,16 @@ mod tests {
     #[test]
     fn wrapper_reports_errors_instead_of_hanging() {
         let wrapped = wrap_script(1, "throw new Error('boom')");
-        assert!(wrapped.contains("catch"), "{wrapped}");
         assert!(wrapped.contains("ok: false"), "{wrapped}");
+        // The reply must be posted from INSIDE the catch arm: an empty catch
+        // (a valid, silent form) leaves the caller waiting for a reply that
+        // never comes. Pin what the arm does, not just that it exists.
+        let catch_at = wrapped.rfind("} catch (e) {").expect("an outer catch arm");
+        let after = &wrapped[catch_at..];
+        assert!(
+            after.contains("ok: false"),
+            "the outer catch must answer the caller: {after}"
+        );
     }
 
     #[test]

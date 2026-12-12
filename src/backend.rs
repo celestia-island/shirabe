@@ -281,10 +281,13 @@ fn well_known_locations(backend: Backend) -> &'static [&'static str] {
         (true, _) => match backend {
             Backend::Chromium => &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
             Backend::Edge => &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
-            // Auto + Chrome fall back to Chrome's well-known macOS path.
+            // Foreign backends have no executable at all; only Auto + Chrome
+            // fall back to Chrome's well-known macOS path.
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             _ => &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
         },
         (false, true) => match backend {
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             Backend::Chromium => &[r"C:\Program Files\Chromium\Application\chrome.exe"],
             Backend::Edge => &[r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"],
             _ => &[
@@ -293,6 +296,7 @@ fn well_known_locations(backend: Backend) -> &'static [&'static str] {
             ],
         },
         _ => match backend {
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             Backend::Chromium => &[
                 "/usr/bin/chromium",
                 "/usr/bin/chromium-browser",
@@ -379,5 +383,23 @@ mod tests {
                 None => std::env::remove_var("SHIRABE_BACKEND"),
             }
         }
+    }
+
+    // MUT:auto-expands -- fold Backend::Wry into the Auto arm (an earlier
+    // version of this PR did exactly that) and Auto stops expanding to the
+    // Chromium candidates; only a clippy lint caught it then, no test did.
+    #[test]
+    fn auto_still_expands_to_the_chromium_candidates() {
+        let auto = system_candidates(Backend::Auto);
+        let names: Vec<&str> = auto
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str())
+            .collect();
+        assert!(
+            names.contains(&"google-chrome"),
+            "Auto must expand to the Chrome candidates: {names:?}"
+        );
+        // Wry has no executable and must not pretend to have one.
+        assert!(system_candidates(Backend::Wry).is_empty());
     }
 }
