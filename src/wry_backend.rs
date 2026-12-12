@@ -61,7 +61,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tao::{
-    dpi::LogicalSize,
+    dpi::{LogicalPosition, LogicalSize},
     event::Event,
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
     window::{Window, WindowBuilder},
@@ -129,7 +129,6 @@ enum Msg {
 /// A page driven by an in-process tauri/wry webview.
 pub struct WryDriver {
     shared: Arc<Shared>,
-    proxy: EventLoopProxy<Msg>,
     instance: String,
     /// Keeps the singleton loop alive for as long as this driver exists.
     _loop: Arc<LoopHandle>,
@@ -215,7 +214,6 @@ impl WryDriver {
         // webview is already up, so this only records the request.
         Ok(Self {
             shared: Arc::clone(&handle.shared),
-            proxy: handle.proxy.clone(),
             instance: "primary".to_string(),
             _loop: Arc::clone(&handle),
         })
@@ -223,12 +221,22 @@ impl WryDriver {
     /// Raw protocol call, presented as a CDP facade.
     pub async fn command(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
+            // Same envelope as CDP: { "result": { "type": ..., "value": ... } }
+            // on success, { "exceptionDetails": { ... } } on a throw. Every
+            // caller in engine.rs unpacks one of those two shapes, so a bare
+            // value here would surface as "non-string" / "unexpected type"
+            // errors on the page above.
             "Runtime.evaluate" => {
                 let expression = params
                     .get("expression")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "Runtime.evaluate: expression is required".to_string())?;
-                self.evaluate(expression).await
+                match self.evaluate(expression).await {
+                    Ok(value) => {
+                        Ok(json!({ "result": { "type": cdp_type_of(&value), "value": value } }))
+                    }
+                    Err(message) => Ok(json!({ "exceptionDetails": { "text": message } })),
+                }
             }
             "Page.navigate" => {
                 let url = params
@@ -380,16 +388,39 @@ impl WryDriver {
     }
 
     /// Resize the window (WebKitGTK takes the viewport from its widget).
+    ///
+    /// The GTK window is resized directly rather than through
+    /// `Window::set_inner_size`: that one queues a request for the event
+    /// loop to apply later, and with the loop idling in `Wait` the resize
+    /// was still pending when the next screenshot was taken (measured: a
+    /// 800x600 request captured as 1280x720). `gtk_window().resize()` applies
+    /// on the main thread in the same idle callback.
     async fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+        use gtk::prelude::GtkWindowExt as _;
+        use tao::platform::unix::WindowExtUnix as _;
+        use wry::Rect;
+
         let instance = self.instance.clone();
         on_main(move || {
             INSTANCES.with_borrow(|instances| {
                 if let Some(live) = instances.get(&instance) {
-                    live.window
-                        .set_inner_size(LogicalSize::new(f64::from(width), f64::from(height)));
+                    // Resize the window AND the webview: wry parents the
+                    // webview in its own X11 child window, which does not
+                    // follow a toplevel resize on its own (measured: the
+                    // window went to 800x600 while innerWidth stayed 1280).
+                    live.window.gtk_window().resize(width as i32, height as i32);
+                    let bounds = Rect {
+                        position: LogicalPosition::new(0.0, 0.0).into(),
+                        size: LogicalSize::new(f64::from(width), f64::from(height)).into(),
+                    };
+                    if let Err(e) = live.webview.set_bounds(bounds) {
+                        tracing::warn!(error = %e, "wry: set_bounds refused the resize");
+                    }
                 }
             });
         });
+        // Give the toolkit one turn to lay the webview out at the new size.
+        tokio::time::sleep(Duration::from_millis(150)).await;
         Ok(())
     }
 }
@@ -405,28 +436,46 @@ fn on_main<F: FnOnce() + Send + 'static>(job: F) {
     });
 }
 
-/// Wrap a function body so its value (or its error) is posted back under
-/// seq through the named script-message channel.
-fn wrap_script(seq: u64, body: &str) -> String {
+/// Wrap a script so its value (or its error) is posted back under `seq`
+/// through the named script-message channel.
+///
+/// CDP's `Runtime.evaluate` takes an *expression*; shirabe's page scripts are
+/// mostly IIFEs such as `(() => JSON.stringify(...))()`. A wrapper that put the
+/// script inside a function body would silently turn those into expression
+/// statements and answer `null` (measured: `(() => 42)()` came back null while
+/// `return 42` came back 42). So the script is first evaluated as an
+/// expression, and only when that is a syntax error is it run as a function
+/// body — which is what keeps `return ...` and `await ...` working too.
+fn wrap_script(seq: u64, script: &str) -> String {
     let mut out = String::new();
     out.push_str("(async () => {\n");
     out.push_str("  const __post = (message) => window.webkit.messageHandlers['");
     out.push_str(REPLY_CHANNEL);
     out.push_str("'].postMessage(message);\n");
     out.push_str("  const __reply = (payload) => {\n");
-    out.push_str("    try { __post(JSON.parse(JSON.stringify(payload))); }\n");
-    out.push_str(
-        "    catch (e) { __post({ ok: false, error: 'not JSON-serializable: ' + String(e) }); }\n",
-    );
+    out.push_str("    try { __post(Object.assign({ id: ");
+    out.push_str(&seq.to_string());
+    out.push_str(" }, payload)); }\n");
+    out.push_str("    catch (e) { __post({ id: ");
+    out.push_str(&seq.to_string());
+    out.push_str(", ok: false, error: 'not JSON-serializable: ' + String(e) }); }\n");
     out.push_str("  };\n");
     out.push_str("  try {\n");
-    out.push_str("    const __run = async () => {");
-    out.push_str(body);
-    out.push_str("};\n");
-    out.push_str("    const value = await __run();\n");
-    out.push_str("    __reply({ id: ");
-    out.push_str(&seq.to_string());
-    out.push_str(", ok: true, value: value === undefined ? null : value });\n");
+    out.push_str("    const __src = ");
+    out.push_str(&serde_json::to_string(script).unwrap_or_default());
+    out.push_str(";\n");
+    out.push_str(
+        "    const __AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;\n",
+    );
+    out.push_str("    let __value;\n");
+    out.push_str(
+        "    try { __value = await (new __AsyncFunction('return (' + __src + ')'))(); }\n",
+    );
+    out.push_str("    catch (__e) {\n");
+    out.push_str("      if (__e instanceof SyntaxError) { __value = await (new __AsyncFunction(__src))(); }\n");
+    out.push_str("      else { throw __e; }\n");
+    out.push_str("    }\n");
+    out.push_str("    __reply({ ok: true, value: __value === undefined ? null : __value });\n");
     out.push_str("  } catch (e) {\n");
     out.push_str("    __reply({ id: ");
     out.push_str(&seq.to_string());
@@ -434,6 +483,18 @@ fn wrap_script(seq: u64, body: &str) -> String {
     out.push_str("  }\n");
     out.push_str("})();");
     out
+}
+
+/// The `type` tag CDP attaches to a `Runtime.evaluate` result.
+fn cdp_type_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "object",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "number",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) | Value::Object(_) => "object",
+    }
 }
 
 fn base64_encode(bytes: &[u8]) -> String {

@@ -1,100 +1,97 @@
-//! Live checks for the wry backend: they need a display (Xvfb) and a built
-//! webview stack, so they are ignored by default and run explicitly:
+//! Live checks for the wry driver against a real webview. They need a
+//! display (Xvfb), so they are ignored by default and run explicitly:
 //!
 //!   xvfb-run -a cargo test --offline --features wry-backend --test wry_live -- --ignored
 //!
 //! Each test asserts on what the page actually did, never on "the call
-//! returned".
+//! returned". `evaluate` here is the bare-value method; the CDP envelope
+//! that `command("Runtime.evaluate")` wraps it in is exercised through the
+//! debug HTTP API in `wry_http.rs`.
 
 #![cfg(feature = "wry-backend")]
 
-use serde_json::json;
 use shirabe::wry_backend::{WryDriver, WryOptions};
+use std::sync::OnceLock;
 
-fn driver() -> WryDriver {
-    WryDriver::new(WryOptions {
-        viewport: Some((800, 600)),
-        ..Default::default()
+// GTK initialises once per process, so every test shares one driver.
+fn driver() -> &'static WryDriver {
+    static DRIVER: OnceLock<WryDriver> = OnceLock::new();
+    DRIVER.get_or_init(|| {
+        WryDriver::new(WryOptions {
+            viewport: Some((800, 600)),
+            ..Default::default()
+        })
+        .expect("the wry driver must come up under a display")
     })
-    .expect("the wry driver must come up under a display")
 }
 
-/// The whole point of the backend: a script's awaited value comes back.
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The whole point of the backend: a script's awaited value comes back,
+/// and a throw surfaces as an error instead of a value.
+///
+/// MUT:expression-vs-body -- make the wrapper treat every script as a
+/// function body and the IIFE half of this test goes red (it answers null).
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn evaluate_returns_awaited_values_and_reports_errors() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let driver = driver();
-        let value = driver
-            .command("Runtime.evaluate", json!({ "expression": "return 6 * 7" }))
-            .await
-            .expect("evaluate");
+    rt().block_on(async {
+        let d = driver();
         assert_eq!(
-            value,
-            json!(42),
-            "an awaited value must come back, got {value}"
+            d.evaluate("return 6 * 7").await.unwrap(),
+            serde_json::json!(42)
         );
-
-        let value = driver
-            .command(
-                "Runtime.evaluate",
-                json!({ "expression": "await new Promise(r => setTimeout(r, 30)); return 'late'" }),
-            )
+        // shirabe's own page scripts are expressions, not bodies.
+        assert_eq!(
+            d.evaluate("(() => JSON.stringify({ w: 1 }))()")
+                .await
+                .unwrap(),
+            serde_json::json!("{\"w\":1}")
+        );
+        let late = d
+            .evaluate("await new Promise(r => setTimeout(r, 30)); return 'late'")
             .await
-            .expect("async evaluate");
-        assert_eq!(value, json!("late"));
-
-        let failure = driver
-            .command(
-                "Runtime.evaluate",
-                json!({ "expression": "throw new Error('boom')" }),
-            )
-            .await;
+            .unwrap();
+        assert_eq!(late, serde_json::json!("late"));
+        let failure = d.evaluate("throw new Error('boom')").await;
         let message = failure.expect_err("a throw must surface as an error");
         assert!(message.contains("boom"), "{message}");
     });
 }
 
-/// Navigation + DOM round trip + PNG capture at the requested viewport.
+const FORM: &str = "data:text/html,<title>live</title><input id=q><button id=b onclick=\"document.getElementById('out').textContent='clicked:'+document.getElementById('q').value\">go</button><p id=out></p>";
+
+/// Navigation + a DOM round trip + PNG capture at the requested viewport.
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn navigate_type_click_and_screenshot_round_trip() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let driver = driver();
-        let page = "data:text/html,<title>live</title><input id=q><button id=b onclick=\"document.getElementById('out').textContent='clicked:'+document.getElementById('q').value\">go</button><p id=out></p>";
-        driver
-            .command("Page.navigate", json!({ "url": page }))
+    rt().block_on(async {
+        let d = driver();
+        d.command("Page.navigate", serde_json::json!({ "url": FORM }))
             .await
             .expect("navigate");
-
-        let title = driver
-            .command("Runtime.evaluate", json!({ "expression": "return document.title" }))
-            .await
-            .expect("title");
-        assert_eq!(title, json!("live"));
-
-        let out = driver
-            .command(
-                "Runtime.evaluate",
-                json!({ "expression": "const q=document.querySelector('#q'); q.value='hello'; q.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#b').click(); return document.querySelector('#out').textContent;" }),
+        assert_eq!(
+            d.evaluate("document.title").await.unwrap(),
+            serde_json::json!("live")
+        );
+        let out = d
+            .evaluate(
+                "(() => { const q=document.querySelector('#q'); q.value='hello'; q.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#b').click(); return document.querySelector('#out').textContent; })()",
             )
             .await
             .expect("drive the form");
-        assert_eq!(out, json!("clicked:hello"));
+        assert_eq!(out, serde_json::json!("clicked:hello"));
 
-        let shot = driver
-            .command("Page.captureScreenshot", json!({}))
+        let shot = d
+            .command("Page.captureScreenshot", serde_json::json!({}))
             .await
             .expect("screenshot");
-        let data = shot.get("data").and_then(|v| v.as_str()).expect("data");
+        let data = shot["data"].as_str().expect("data");
         use base64::Engine as _;
         let png = base64::engine::general_purpose::STANDARD
             .decode(data)
@@ -114,15 +111,11 @@ fn navigate_type_click_and_screenshot_round_trip() {
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn unimplemented_methods_name_themselves() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let driver = driver();
+    rt().block_on(async {
+        let d = driver();
         for method in ["Input.dispatchMouseEvent", "Accessibility.getFullAXTree"] {
-            let failure = driver
-                .command(method, json!({}))
+            let failure = d
+                .command(method, serde_json::json!({}))
                 .await
                 .expect_err("must be refused");
             assert!(failure.contains(method), "{failure}");

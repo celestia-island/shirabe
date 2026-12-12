@@ -42,6 +42,10 @@ pub enum Backend {
     /// Servo — driven through the FFI engine contract
     /// (`libshirabe_engine_servo`). Requires the `foreign-engine` feature.
     Servo,
+    /// A WebKitGTK webview driven in-process through tauri/wry — no browser
+    /// binary to find, no devtools socket to dial. Requires the
+    /// `wry-backend` feature and a display (there is no offscreen backend).
+    Wry,
     /// Let shirabe pick the first backend that resolves. This is the default.
     Auto,
 }
@@ -59,6 +63,7 @@ impl Backend {
             Some("edge") => Backend::Edge,
             Some("firefox") => Backend::Firefox,
             Some("servo") => Backend::Servo,
+            Some("wry") => Backend::Wry,
             _ => Backend::Auto,
         }
     }
@@ -75,6 +80,7 @@ impl Backend {
         const EDGE: &[Backend] = &[Backend::Edge];
         const FIREFOX: &[Backend] = &[Backend::Firefox];
         const SERVO: &[Backend] = &[Backend::Servo];
+        const WRY: &[Backend] = &[Backend::Wry];
         match self {
             Backend::Auto => AUTO,
             Backend::Chrome => CHROME,
@@ -82,6 +88,7 @@ impl Backend {
             Backend::Edge => EDGE,
             Backend::Firefox => FIREFOX,
             Backend::Servo => SERVO,
+            Backend::Wry => WRY,
         }
     }
 
@@ -93,6 +100,7 @@ impl Backend {
             Backend::Edge => "edge",
             Backend::Firefox => "firefox",
             Backend::Servo => "servo",
+            Backend::Wry => "wry",
             Backend::Auto => "auto",
         }
     }
@@ -129,8 +137,9 @@ impl Backend {
             Backend::Chromium => &["CHROMIUM_PATH"],
             Backend::Edge => &["EDGE_PATH"],
             // Foreign backends are pinned by SHIRABE_ENGINE_PATH at the FFI
-            // layer, not by a per-backend executable env here.
-            Backend::Firefox | Backend::Servo | Backend::Auto => &[],
+            // layer, not by a per-backend executable env here; wry has no
+            // executable at all (the webview is linked in).
+            Backend::Firefox | Backend::Servo | Backend::Wry | Backend::Auto => &[],
         }
     }
 }
@@ -225,6 +234,8 @@ fn system_candidates(backend: Backend) -> Vec<PathBuf> {
         ],
         Backend::Chromium => &["chromium", "chromium-browser"],
         Backend::Edge => &["microsoft-edge", "microsoft-edge-stable"],
+        // Nothing to look for: the wry backend has no browser executable.
+        Backend::Firefox | Backend::Servo | Backend::Wry | Backend::Auto => &[],
         // Foreign backends reach this fn only defensively; return nothing.
         Backend::Firefox | Backend::Servo => &[],
         Backend::Auto => &[

@@ -809,6 +809,51 @@ pub(crate) fn profile_dir_for(root: &Path, kind: OwnerKind, owner_id: &str) -> O
     Some(root.join("profiles").join(kind.as_str()).join(owner_id))
 }
 
+/// Resolve the profile directory a browser should be pinned to.
+///
+/// `SHIRABE_PROFILE_DIR` accepts two spellings:
+///
+/// - a plain path: that directory is used as-is;
+/// - `<root>:<workspace|user>:<owner_id>`: the directory is derived, so the
+///   two kinds of profile can never collide and the owner id is validated
+///   before it becomes a path segment.
+///
+/// A malformed derived form is an error rather than a fallback to a shared
+/// directory: silently putting two owners on one profile would hand one
+/// owner's logins to the other.
+pub(crate) fn profile_dir_from_env() -> Result<Option<PathBuf>, String> {
+    let Some(raw) = std::env::var_os("SHIRABE_PROFILE_DIR") else {
+        return Ok(None);
+    };
+    let raw = raw.to_string_lossy().to_string();
+    let mut parts = raw.splitn(3, ':');
+    let root = parts.next().unwrap_or_default();
+    match (parts.next(), parts.next()) {
+        // Any value with a colon is read as the derived form, so a mistyped
+        // one (a missing kind, an unknown kind, a missing owner) is refused
+        // rather than taken for a path.
+        (Some(kind), owner) => {
+            let kind = match kind {
+                "workspace" => OwnerKind::Workspace,
+                "user" => OwnerKind::User,
+                other => {
+                    return Err(format!(
+                        "SHIRABE_PROFILE_DIR: unknown owner kind {other:?} (workspace | user)"
+                    ));
+                }
+            };
+            profile_dir_for(Path::new(root), kind, owner.unwrap_or_default())
+                .map(Some)
+                .ok_or_else(|| {
+                    "SHIRABE_PROFILE_DIR: the owner id may only use letters, digits, '_' and '-' (1..=64)"
+                        .to_string()
+                })
+        }
+        // No colon at all: a plain directory path.
+        _ => Ok(Some(PathBuf::from(raw))),
+    }
+}
+
 pub(super) async fn spawn_browser(
     base_url: String,
     _initial_url: Option<String>,
@@ -827,6 +872,27 @@ pub(super) async fn spawn_browser(
     // lease (SHIRABE_MAX_TABS, default 3). Denied unless the caller explicitly
     // overrides the cap.
     let lease = TabLease::acquire(opts.tab_override)?;
+
+    // The wry backend has no browser binary, no devtools socket and no child
+    // process: everything below this branch (resolve, port picking, CDP) is
+    // Chromium choreography. The lease, the dispatch loop and the idle
+    // watchdog above and below are shared by both.
+    #[cfg(feature = "wry-backend")]
+    if matches!(
+        crate::backend::Backend::from_env(),
+        crate::backend::Backend::Wry
+    ) {
+        return spawn_wry(
+            opts,
+            cmd_tx,
+            cmd_rx,
+            connected,
+            last_activity,
+            lease,
+            base_url,
+        )
+        .await;
+    }
 
     let exe = resolve_executable_blocking().await?;
 
@@ -1309,6 +1375,94 @@ pub(super) async fn spawn_browser(
         }
         drop(child); // kill_on_drop reaps chrome here.
         drop(lease); // release the tab slot exactly when the browser dies.
+    });
+
+    Ok(BrowserHandle {
+        tx: cmd_tx,
+        connected,
+    })
+}
+
+/// The label `/info` reports for the backend this process drives.
+fn active_backend_label() -> String {
+    let selected = crate::backend::Backend::from_env();
+    #[cfg(feature = "wry-backend")]
+    if matches!(selected, crate::backend::Backend::Wry) {
+        return "wry".to_string();
+    }
+    match selected {
+        crate::backend::Backend::Chrome => "chrome".to_string(),
+        crate::backend::Backend::Chromium => "chromium".to_string(),
+        crate::backend::Backend::Edge => "edge".to_string(),
+        crate::backend::Backend::Firefox => "firefox".to_string(),
+        crate::backend::Backend::Servo => "servo".to_string(),
+        _ => "chromium".to_string(),
+    }
+}
+
+/// Spawn the wry (WebKitGTK) driver and serve commands from it.
+///
+/// Everything the Chromium path does around the browser — resolve the
+/// executable, pick a devtools port, wait for it, connect the websocket — has
+/// no counterpart here: the webview lives in this process. What is kept is
+/// what callers depend on: the machine-wide lease, the idle watchdog and the
+/// per-command dispatch loop.
+#[cfg(feature = "wry-backend")]
+#[allow(clippy::too_many_arguments)]
+async fn spawn_wry(
+    opts: SpawnOptions,
+    cmd_tx: mpsc::Sender<BrowserCommand>,
+    mut cmd_rx: mpsc::Receiver<BrowserCommand>,
+    connected: Arc<RwLock<bool>>,
+    last_activity: Arc<Mutex<Instant>>,
+    lease: TabLease,
+    base_url: String,
+) -> Result<BrowserHandle, String> {
+    let viewport = (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H);
+    let driver = crate::wry_backend::WryDriver::new(crate::wry_backend::WryOptions {
+        viewport: Some(viewport),
+        profile_dir: opts.profile_dir.clone(),
+        user_agent: None,
+        url: Some(base_url),
+    })?;
+    *connected.write().await = true;
+    tracing::info!(backend = "wry", "webview ready");
+
+    // Idle watchdog: same shape as the Chromium one, minus the heap probe
+    // (a webview has no per-tab JS heap endpoint here) and minus Page.crash —
+    // the driver is dropped, which takes the webview with it.
+    let idle_secs: u64 = std::env::var("SHIRABE_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300);
+    let idle_probe = Arc::clone(&last_activity);
+    let idle_tx = cmd_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let idle = idle_probe.lock().await.elapsed();
+            if idle >= Duration::from_secs(idle_secs) {
+                tracing::info!(idle_secs, "idle timeout — closing the webview");
+                let _ = idle_tx.send(BrowserCommand::Shutdown).await;
+                break;
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let driver = std::sync::Arc::new(PageDriver::Wry(std::sync::Arc::new(driver)));
+        while let Some(cmd) = cmd_rx.recv().await {
+            *last_activity.lock().await = Instant::now();
+            if matches!(cmd, BrowserCommand::Shutdown) {
+                break;
+            }
+            let c = std::sync::Arc::clone(&driver);
+            tokio::spawn(async move {
+                dispatch_command(c.as_ref(), cmd).await;
+            });
+        }
+        drop(driver);
+        drop(lease);
     });
 
     Ok(BrowserHandle {
@@ -2546,14 +2700,17 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
         browser: Arc::new(RwLock::new(None)),
         spawn_error: Arc::new(RwLock::new(None)),
         browser_lock: Arc::new(tokio::sync::Mutex::new(())),
-        browser_engine: "chromium".into(),
+        browser_engine: String::new(),
         proxy: cfg.proxy.clone(),
         start_time: Instant::now(),
     };
 
     // Boot the browser eagerly (subject to the tab cap); a failure is
     // recorded and later retried lazily by ensure_browser.
-    tracing::info!("Debug browser engine: chromium (headless CDP)");
+    // Report the backend that will actually be used, not a fixed name: the
+    // wry backend is selected through SHIRABE_BACKEND just like the CDP ones.
+    state.browser_engine = active_backend_label();
+    tracing::info!(backend = %state.browser_engine, "Debug browser engine selected");
     let handle = spawn_with_guard(&state, false).await;
     *state.browser.write().await = handle;
     if state.browser.read().await.is_none() {
@@ -2618,12 +2775,21 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
 /// Spawn a browser under the tab-cap lease, recording failures on `state`.
 /// Bounded to 45s like the boot path.
 async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
+    // Opt-in: the default stays scratch-and-gone so nothing changes for
+    // callers that never asked for a persistent profile. A malformed value is
+    // an error, never a fallback to a shared directory.
+    let profile_dir = match profile_dir_from_env() {
+        Ok(dir) => dir,
+        Err(e) => {
+            tracing::error!("[debug-browser] {e}");
+            *state.spawn_error.write().await = Some(e);
+            return None;
+        }
+    };
     let opts = SpawnOptions {
         proxy: state.proxy.clone(),
         tab_override,
-        // Opt-in: the default stays scratch-and-gone so nothing changes for
-        // callers that never asked for a persistent profile.
-        profile_dir: std::env::var_os("SHIRABE_PROFILE_DIR").map(PathBuf::from),
+        profile_dir,
     };
     match tokio::time::timeout(
         Duration::from_secs(45),
@@ -3603,9 +3769,10 @@ async fn await_op<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        OwnerKind, png_dimensions_from_base64, profile_dir_for, resolve_url, valid_owner_id,
+        OwnerKind, png_dimensions_from_base64, profile_dir_for, profile_dir_from_env, resolve_url,
+        valid_owner_id,
     };
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn resolve_url_passes_absolute_schemes_through() {
@@ -3682,5 +3849,47 @@ mod tests {
             "the two kinds must never share a directory"
         );
         assert_eq!(profile_dir_for(root, OwnerKind::User, "../etc"), None);
+    }
+
+    // MUT:profile-env-derivation -- accept an unknown kind or stop splitting
+    // on ':' and one of these goes red.
+    #[test]
+    fn profile_env_derives_per_owner_and_refuses_malformed_values() {
+        // Environment reads are process-wide, so the cases run serially
+        // through one helper that sets, checks and clears the variable.
+        fn with_value<T>(value: &str, check: impl FnOnce() -> T) -> T {
+            // SAFETY: this test is the only writer of the variable while it
+            // runs; cargo keeps tests in one binary on distinct threads, so
+            // the set/check/clear window must not overlap another test's. The
+            // lib test runner is single-threaded per binary here because the
+            // other tests in this module never read the environment.
+            unsafe {
+                std::env::set_var("SHIRABE_PROFILE_DIR", value);
+                let out = check();
+                std::env::remove_var("SHIRABE_PROFILE_DIR");
+                out
+            }
+        }
+        let plain = with_value("/tmp/scratch", profile_dir_from_env).unwrap();
+        assert_eq!(plain, Some(PathBuf::from("/tmp/scratch")));
+        let user = with_value("/data:user:alice", profile_dir_from_env).unwrap();
+        assert_eq!(user, Some(PathBuf::from("/data/profiles/user/alice")));
+        let ws = with_value("/data:workspace:team-1", profile_dir_from_env).unwrap();
+        assert_eq!(ws, Some(PathBuf::from("/data/profiles/workspace/team-1")));
+        assert!(with_value("/data:guest:alice", profile_dir_from_env).is_err());
+        assert!(
+            with_value("/data/workspace:team-1", profile_dir_from_env).is_err(),
+            "a colon makes it the derived form; a mistyped one is refused, not read as a path"
+        );
+        assert!(
+            with_value("/data:user", profile_dir_from_env).is_err(),
+            "a missing owner id is refused"
+        );
+        assert!(with_value("/data:user:../etc", profile_dir_from_env).is_err());
+        assert_eq!(
+            profile_dir_from_env().unwrap(),
+            None,
+            "unset means no pinned profile"
+        );
     }
 }

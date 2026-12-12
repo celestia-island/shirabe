@@ -1,0 +1,149 @@
+//! End-to-end through shirabe's own debug HTTP API with SHIRABE_BACKEND=wry.
+//! Needs a display (Xvfb), so it is ignored by default:
+//!
+//!   xvfb-run -a cargo test --offline --features wry-backend --test wry_http -- --ignored
+//!
+//! This is the surface a real consumer (the MCP server, an evernight node,
+//! a person with curl) uses, so it is the one that has to hold.
+
+#![cfg(feature = "wry-backend")]
+
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 3951;
+
+async fn post(path: &str, body: Value) -> Value {
+    let url = format!("http://127.0.0.1:{PORT}{path}");
+    let raw = reqwest::Client::new()
+        .post(&url)
+        .timeout(Duration::from_secs(90))
+        .json(&body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {path}: {e}"));
+    raw.json()
+        .await
+        .unwrap_or_else(|e| panic!("POST {path} body: {e}"))
+}
+
+async fn get(path: &str) -> Value {
+    let url = format!("http://127.0.0.1:{PORT}{path}");
+    reqwest::Client::new()
+        .get(&url)
+        .timeout(Duration::from_secs(90))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("GET {path}: {e}"))
+        .json()
+        .await
+        .unwrap_or_else(|e| panic!("GET {path} body: {e}"))
+}
+
+fn png_size(data: &str) -> (u32, u32) {
+    use base64::Engine as _;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("base64");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
+    (
+        u32::from_be_bytes([png[16], png[17], png[18], png[19]]),
+        u32::from_be_bytes([png[20], png[21], png[22], png[23]]),
+    )
+}
+
+/// The form page every step below drives.
+const FORM: &str = "data:text/html,<title>via-http</title><input id=q><button id=b onclick=\"document.getElementById('out').textContent='clicked:'+document.getElementById('q').value\">go</button><p id=out></p>";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn debug_api_drives_a_real_webview() {
+    // shirabe builds reqwest with rustls-no-provider (see src/main.rs), so the
+    // test client has to install a provider exactly like the binary does.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    tokio::spawn(async {
+        let cfg = shirabe::DebugServerConfig {
+            base_url: "about:blank".to_string(),
+            dev_port: 0,
+            dist_dir: "(test)".to_string(),
+            package_name: "shirabe".to_string(),
+            proxy: None,
+        };
+        let _ = shirabe::start_debug_server(cfg, PORT).await;
+    });
+
+    // The HTTP face only comes up once the webview exists; WebKitGTK spawns
+    // its processes first, which took up to 31 s on a loaded host.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        // Connection refused is the normal state while the webview is still
+        // coming up, so the poll must swallow it rather than panic.
+        if let Ok(reply) = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{PORT}/health"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            && let Ok(reply) = reply.json::<Value>().await
+            && reply.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the debug API never came up");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    // /info must name the backend that is actually running.
+    let info = get("/info").await;
+    assert_eq!(
+        info["data"]["browser_engine"],
+        json!("wry"),
+        "the info face must report the backend in use: {info}"
+    );
+
+    // Navigate, then read the page back three different ways.
+    let nav = post("/navigate", json!({ "url": FORM })).await;
+    assert_eq!(nav["ok"], json!(true), "{nav}");
+    assert_eq!(nav["data"]["title"], json!("via-http"), "{nav}");
+
+    let eval = post(
+        "/evaluate",
+        json!({ "expression": "(() => JSON.stringify(6 * 7))()" }),
+    )
+    .await;
+    assert_eq!(eval["data"]["result"], json!("42"), "{eval}");
+
+    let dom = get("/dom?selector=%23q").await;
+    assert_eq!(dom["ok"], json!(true), "{dom}");
+    assert_eq!(dom["data"]["tag"], json!("input"), "{dom}");
+
+    // A selector that is not on the page must say so, not fail obscurely.
+    let missing = get("/dom?selector=%23nope").await;
+    assert_eq!(missing["ok"], json!(false), "{missing}");
+
+    // Drive the form through page script (the wry backend has no trusted
+    // input; evaluate is the supported way to act).
+    let acted = post(
+        "/evaluate",
+        json!({ "expression": "(() => { const q = document.querySelector('#q'); q.value = 'hello'; q.dispatchEvent(new Event('input', { bubbles: true })); document.querySelector('#b').click(); return document.querySelector('#out').textContent; })()" }),
+    )
+    .await;
+    assert_eq!(acted["data"]["result"], json!("clicked:hello"), "{acted}");
+
+    // Screenshot at the default viewport, then after an explicit resize.
+    let shot = post("/screenshot", json!({})).await;
+    let size = png_size(shot["data"]["data"].as_str().expect("png data"));
+    assert_eq!(size, (1280, 720), "default viewport capture: {shot}");
+
+    assert_eq!(
+        post("/resize", json!({ "width": 800, "height": 600 })).await["ok"],
+        json!(true)
+    );
+    let shot = post("/screenshot", json!({})).await;
+    let size = png_size(shot["data"]["data"].as_str().expect("png data"));
+    assert_eq!(size, (800, 600), "capture after /resize");
+
+    // Input.* has no wry implementation; the API must say so by name.
+    let click = post("/click", json!({ "selector": "#b" })).await;
+    assert_eq!(click["ok"], json!(false), "{click}");
+}
