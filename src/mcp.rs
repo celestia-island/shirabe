@@ -148,7 +148,8 @@ impl Server {
     /// that do answer ok:false with 200 (history, console) need a page and a
     /// display to reach, and the shape is what matters here. The debug API
     /// is not uniform about it — most refusals are 400, 503 or 504 — which is
-    /// why this reads the body and not the status.
+    /// why a non-2xx is refused by the status it carries and a 2xx by the
+    /// body's ok flag: neither path reaches the other.
     async fn answer(path: &str, resp: reqwest::Response) -> Result<Value, McpError> {
         let status = resp.status();
         let text = resp
@@ -981,6 +982,23 @@ const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
 
 /// What /health says, decided from two facts so that it can be tested with
 /// no server at all: what the debug API reports (None while it does not
+/// What /health answers, given what the probe sees and how long the face has
+/// been up. The handler is this and nothing else, so the age is the face's
+/// and not a constant: with it forced to zero a face whose debug server never
+/// answers said "starting" for ever (a reviewer cut it so and every suite
+/// stayed green).
+///
+/// MUT:health-face-age -- pass a fixed age from the handler, and
+/// health_uses_the_faces_own_age fails.
+async fn health_response(
+    engine: Option<(String, bool, bool)>,
+    face_age: Duration,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let (status, body) = health_answer(engine, face_age);
+    (status, axum::Json(body)).into_response()
+}
+
 /// answer) and how long the face has been up.
 ///
 /// tools/list answers with no browser at all, so a probe that stops there
@@ -1033,11 +1051,7 @@ fn health_answer(
 async fn health(
     axum::extract::State(state): axum::extract::State<McpState>,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-
-    let engine = state.probe.engine_state().await;
-    let (status, body) = health_answer(engine, state.since.elapsed());
-    (status, axum::Json(body)).into_response()
+    health_response(state.probe.engine_state().await, state.since.elapsed()).await
 }
 
 async fn serve_mcp(
@@ -1103,6 +1117,44 @@ mod tests {
         add_host(&mut hosts, "   ");
         assert_eq!(hosts, ["localhost", "127.0.0.1", "browser-engine.internal"]);
     }
+    /// The handler passes the face's own age, and an old face with no
+    /// debug server is unavailable, not starting for ever. A reviewer forced
+    /// the age to zero at the call site: lib 53 green, mcp_http 5 green.
+    ///
+    /// MUT:health-face-age -- the handler passes a fixed age (or the module's
+    /// source stops spelling `state.since.elapsed()` at that call), and the
+    /// second half fails; the first half fails if health_answer forgets the
+    /// age altogether.
+    #[tokio::test]
+    async fn health_uses_the_faces_own_age() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let young = super::health_response(None, Duration::from_secs(1)).await;
+        assert_eq!(young.status(), StatusCode::OK, "{young:?}");
+        let old = super::health_response(
+            None,
+            super::DEBUG_SERVER_START_BUDGET + Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(
+            old.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a face with no debug server, older than the budget: {old:?}"
+        );
+        // ...and the handler hands over the face's age as it is, not a value.
+        let source = include_str!("mcp.rs");
+        let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
+        assert_eq!(
+            code.matches(
+                "health_response(state.probe.engine_state().await, state.since.elapsed())"
+            )
+            .count(),
+            1,
+            "the handler no longer passes the face's own age"
+        );
+    }
+
     /// The four answers /health can give, with no server involved.
     ///
     /// MUT:health-answer -- return 200 for a failed engine, or keep saying

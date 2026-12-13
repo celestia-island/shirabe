@@ -947,3 +947,55 @@ async fn a_failed_boot_is_named_by_every_later_call() {
     let engine = get(port, "/engine").await;
     assert_eq!(engine["data"]["starting"], json!(false), "{engine}");
 }
+
+/// The accept half of the profile policy: a derived value is resolved per
+/// owner and the browser really uses that directory. Every display test
+/// built its driver with `profile_dir: None`, so a reviewer cut the option
+/// out of the engine's spawn and every suite stayed green — the feature
+/// worked, was observable, and nothing asserted it.
+///
+/// MUT:profile-accepted -- hand the spawn `None` instead of the resolved
+/// profile (or refuse every value), and the directory is never created.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the wry spawn path; run with xvfb-run"]
+async fn an_accepted_profile_directory_is_the_one_the_browser_uses() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(String, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(&self.0, value),
+                    None => std::env::remove_var(&self.0),
+                }
+            }
+        }
+    }
+    let _profile = Restore(
+        "SHIRABE_PROFILE_DIR".to_string(),
+        std::env::var_os("SHIRABE_PROFILE_DIR"),
+    );
+    let root =
+        std::env::temp_dir().join(format!("shirabe-profile-accepted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe {
+        std::env::set_var(
+            "SHIRABE_PROFILE_DIR",
+            format!("{}:workspace:team-1", root.display()),
+        );
+    }
+    let port = free_port();
+    serve(port).await;
+    wait_connected(port).await;
+    let derived = root.join("profiles").join("workspace").join("team-1");
+    assert!(
+        derived.is_dir(),
+        "the browser did not use the derived profile directory: {}",
+        derived.display()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

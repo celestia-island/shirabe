@@ -4198,6 +4198,26 @@ mod tests {
             code.contains("Some(exhausted_wait_reason(last.as_deref(), in_flight))"),
             "the write no longer passes the flag it read"
         );
+        // ...and a replacement spawn starts with no failure on record: the
+        // stale handle is dropped, the record is cleared, and only then is
+        // the spawn started. With the clear gone, the branch below it read a
+        // previous refusal into a spawn still in flight and answered 503 with
+        // it (a reviewer deleted the line and all twelve lifecycle tests
+        // stayed green). MUT:spawn-error-cleared -- drop or move the clear,
+        // and the next assertion fails.
+        let ensure = &code[code
+            .find("async fn ensure_browser(")
+            .expect("ensure_browser")..];
+        let drop = ensure
+            .find("state.browser.write().await.take();")
+            .expect("the drop");
+        let clear = ensure[drop..]
+            .find("*state.spawn_error.write().await = None;")
+            .expect("the clear after the drop");
+        let spawn = ensure[drop + clear..]
+            .find("tokio::spawn(async move {")
+            .expect("the spawn after the clear");
+        assert!(drop < drop + clear && drop + clear < drop + clear + spawn);
     }
 
     /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
