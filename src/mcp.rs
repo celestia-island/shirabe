@@ -144,8 +144,11 @@ impl Server {
     /// Every call into the API ends here, in one place, so that no helper can
     /// forget a refusal. Three copies of this tail existed, and a mutation
     /// review found that dropping the check from one of them changed nothing
-    /// any test could see. Tested on a response built in memory, because no
-    /// handler answers a POST with ok:false and 200 today.
+    /// any test could see. Tested on a response built in memory: the handlers
+    /// that do answer ok:false with 200 (history, console) need a page and a
+    /// display to reach, and the shape is what matters here. The debug API
+    /// is not uniform about it — most refusals are 400, 503 or 504 — which is
+    /// why this reads the body and not the status.
     async fn answer(path: &str, resp: reqwest::Response) -> Result<Value, McpError> {
         let status = resp.status();
         let text = resp

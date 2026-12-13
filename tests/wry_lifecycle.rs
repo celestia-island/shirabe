@@ -874,3 +874,76 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     .await;
     assert_eq!(again["data"]["result"], json!(42), "{again}");
 }
+
+/// Every page call that lands after the boot has failed for a reason names that
+/// reason — none of them leaves the engine saying a start is happening when
+/// nothing is. With no wait to spend, the exhausted arm of ensure_browser runs
+/// on every call, and a cut at its call site (the flag forced true, or the write
+/// deleted) put "still starting" on the wire over the profile error.
+///
+/// MUT:still-starting-only-in-flight -- force the flag at the call site and the
+/// last answer below is "still starting" instead of the failure.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the wry spawn path; run with xvfb-run"]
+async fn a_failed_boot_is_named_by_every_later_call() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(String, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(&self.0, value),
+                    None => std::env::remove_var(&self.0),
+                }
+            }
+        }
+    }
+    let _profile = Restore(
+        "SHIRABE_PROFILE_DIR".to_string(),
+        std::env::var_os("SHIRABE_PROFILE_DIR"),
+    );
+    let _wait = Restore(
+        "SHIRABE_BOOT_WAIT_SECS".to_string(),
+        std::env::var_os("SHIRABE_BOOT_WAIT_SECS"),
+    );
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe {
+        std::env::set_var("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner");
+        std::env::set_var("SHIRABE_BOOT_WAIT_SECS", "0");
+    }
+    let port = free_port();
+    serve(port).await;
+    // The boot fails on its own; the engine label says so ("none").
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = get(port, "/engine").await;
+        if state["data"]["engine"] == json!("none") && state["data"]["starting"] == json!(false) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the boot never failed: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut last = String::new();
+    for _ in 0..10 {
+        let reply = post_once(
+            port,
+            "/evaluate",
+            json!({ "expression": "(() => 6 * 7)()" }),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        last = reply["error"].as_str().unwrap_or("").to_string();
+    }
+    assert!(last.contains("bogus"), "{last}");
+    let info = get(port, "/info").await;
+    let named = info["data"]["browser_error"].as_str().unwrap_or("");
+    assert!(named.contains("bogus"), "{info}");
+    let engine = get(port, "/engine").await;
+    assert_eq!(engine["data"]["starting"], json!(false), "{engine}");
+}

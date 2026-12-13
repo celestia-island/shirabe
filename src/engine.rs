@@ -4181,6 +4181,23 @@ mod tests {
         // In flight, the start is the truth even over an older failure.
         let starting = super::exhausted_wait_reason(Some("tab cap reached (1/1)"), true);
         assert!(starting.contains("still starting"), "{starting}");
+        // ...and the call site passes the flag as it is read. A reviewer
+        // forced it to true there, and deleted the write altogether, with
+        // every suite green and the false reason on the wire.
+        let source = include_str!("engine.rs");
+        let code = source[..source.find("#[cfg(test)]").expect("a test module")]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            code.matches("let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;")
+                .count(),
+            1
+        );
+        assert!(
+            code.contains("Some(exhausted_wait_reason(last.as_deref(), in_flight))"),
+            "the write no longer passes the flag it read"
+        );
     }
 
     /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
