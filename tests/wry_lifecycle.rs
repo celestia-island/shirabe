@@ -322,6 +322,24 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     unsafe { std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", "1") };
     let port = free_port();
     serve(port).await;
+
+    // Just-up is not idle: the idle clock starts when the browser is ready,    // not when the spawn began. Three mutations that removed that reset
+    // survived the old test, which only looked at the browser after the fact.
+    let up_at = std::time::Instant::now();
+    while up_at.elapsed() < Duration::from_secs(3) {
+        let info = get(port, "/info").await;
+        assert_eq!(
+            info["data"]["browser_connected"],
+            json!(true),
+            "a browser that has just come up is not idle: {info}"
+        );
+        // While it is up, /engine must not call it starting, and the slot
+        // it holds must be the one tab it is.
+        let engine = get(port, "/engine").await;
+        assert_eq!(engine["data"]["starting"], json!(false), "{engine}");
+        assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     wait_connected(port).await;
     // Polled through /engine, which reads state alone. (/info asks the browser
     // for its viewport, which counts as activity: polled through /info, no

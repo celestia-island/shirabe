@@ -1143,8 +1143,7 @@ mod tests {
             .unwrap();
         let refused = super::Server::answer("evaluate", reqwest::Response::from(raw))
             .await
-            .err()
-            .expect("ok:false must be refused");
+            .expect_err("ok:false must be refused");
         assert!(
             format!("{refused:?}").contains("evaluate: no script reply"),
             "{refused:?}"

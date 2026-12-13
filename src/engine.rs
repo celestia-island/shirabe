@@ -3187,7 +3187,7 @@ async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
         // Someone holds the browser lock without a connected browser to show:
         // the boot, a restart, or a spawn a request started. Reading the lock
         // is all it takes — no state to keep in step.
-        "starting": connected == false && state.browser_lock.try_lock().is_err(),
+        "starting": !connected && state.browser_lock.try_lock().is_err(),
     })))
 }
 
@@ -4047,6 +4047,15 @@ mod tests {
             timeout
         ));
         assert!(super::should_recycle(true, Duration::from_secs(2), timeout));
+        // Exactly at the timeout counts as idle: the comparison is inclusive,
+        // and a mutation review found the other cases did not sit on the
+        // boundary, so `>= -> >` survived.
+        assert!(super::should_recycle(true, timeout, timeout));
+        assert!(!super::should_recycle(
+            true,
+            timeout - Duration::from_millis(1),
+            timeout
+        ));
         // Zero disables, for a browser that is up.
         assert!(!super::should_recycle(
             true,
