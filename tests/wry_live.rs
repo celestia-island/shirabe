@@ -194,7 +194,13 @@ async fn wry_build_does_not_freeze_the_runtime() {
         // waits forever for it on drop — a panicking test hung the binary
         // just the same (measured: five minutes, no output). Leave, loudly,
         // with a failing status.
-        eprintln!("the build never came back inside the bound: a thread is stuck in it");
+        // Written to stderr as a file, not with eprintln!: libtest captures
+        // that, and leaving with an exit status skips its reporter — a
+        // reviewer re-cut the deadlock and got rc=101 with no word about why.
+        let _ = std::fs::write(
+            "/dev/stderr",
+            "the build never came back inside the bound: a thread is stuck in it\n",
+        );
         std::process::exit(101)
     })
     .expect("the webview comes up");
