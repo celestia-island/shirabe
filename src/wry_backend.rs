@@ -185,6 +185,21 @@ fn loop_handle() -> Result<Arc<LoopHandle>, String> {
     .clone()
 }
 
+/// One build at a time, per process. The GTK loop is a process-wide
+/// singleton, and every DebugState has its own browser lock — so two servers
+/// in one process (which the live tests create, and a host could too) can
+/// otherwise build two webviews on the one loop at the same time. A mutation
+/// review saw the live suite segfault in three of five full runs while every
+/// single test passed, which is what a race on the loop looks like.
+static BUILD: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn build_lock() -> std::sync::MutexGuard<'static, ()> {
+    BUILD
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl WryDriver {
     /// [`Self::new`], off the async runtime.
     ///
@@ -197,18 +212,21 @@ impl WryDriver {
     /// stale and a second process had taken the slot. The build runs on the
     /// blocking pool instead; the runtime keeps running everything else.
     pub async fn start(options: WryOptions) -> Result<Self, String> {
-        tokio::task::spawn_blocking(move || Self::new(options))
-            .await
-            .unwrap_or_else(|joined| {
-                Err(format!(
-                    "the task building the webview {}",
-                    if joined.is_panic() {
-                        "panicked"
-                    } else {
-                        "was cancelled"
-                    }
-                ))
-            })
+        tokio::task::spawn_blocking(move || {
+            let _one_at_a_time = build_lock();
+            Self::new(options)
+        })
+        .await
+        .unwrap_or_else(|joined| {
+            Err(format!(
+                "the task building the webview {}",
+                if joined.is_panic() {
+                    "panicked"
+                } else {
+                    "was cancelled"
+                }
+            ))
+        })
     }
 
     /// Bring the GTK loop up (once per process) and make sure one webview
@@ -218,6 +236,11 @@ impl WryDriver {
     /// singleton: later drivers share it and reuse the live webview. That
     /// matches the engine's own model (one process, one browser).
     pub fn new(options: WryOptions) -> Result<Self, String> {
+        let _one_at_a_time = build_lock();
+        Self::new_locked(options)
+    }
+
+    fn new_locked(options: WryOptions) -> Result<Self, String> {
         let handle = loop_handle()?;
         let mut built = handle
             .built

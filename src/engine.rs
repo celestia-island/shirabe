@@ -3187,6 +3187,9 @@ async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
         // Someone holds the browser lock without a connected browser to show:
         // the boot, a restart, or a spawn a request started. Reading the lock
         // is all it takes — no state to keep in step.
+        // MUT:starting-flag -- report it always false and a health check takes
+        // a starting engine for a ready one; always true and one that is up
+        // never looks ready.
         "starting": !connected && state.browser_lock.try_lock().is_err(),
     })))
 }
