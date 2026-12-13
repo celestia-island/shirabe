@@ -186,6 +186,31 @@ fn loop_handle() -> Result<Arc<LoopHandle>, String> {
 }
 
 impl WryDriver {
+    /// [`Self::new`], off the async runtime.
+    ///
+    /// `new` blocks for as long as the webview takes to come up — it waits
+    /// on a channel with a plain receive — and a blocking wait on a runtime
+    /// thread freezes every task that was spawned from that thread and not
+    /// yet polled. Measured: the tab-lease watchdog spawned just before the
+    /// build was first polled only when the build ended, thirty seconds
+    /// later, by which time the lease entry it exists to refresh had gone
+    /// stale and a second process had taken the slot. The build runs on the
+    /// blocking pool instead; the runtime keeps running everything else.
+    pub async fn start(options: WryOptions) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || Self::new(options))
+            .await
+            .unwrap_or_else(|joined| {
+                Err(format!(
+                    "the task building the webview {}",
+                    if joined.is_panic() {
+                        "panicked"
+                    } else {
+                        "was cancelled"
+                    }
+                ))
+            })
+    }
+
     /// Bring the GTK loop up (once per process) and make sure one webview
     /// exists on it.
     ///

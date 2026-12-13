@@ -1378,7 +1378,7 @@ pub(super) async fn spawn_browser(
                 break;
             }
             watch_lease.refresh();
-            if !idle_timeout.is_zero() && watch_activity.lock().await.elapsed() >= idle_timeout {
+            if should_recycle(true, watch_activity.lock().await.elapsed(), idle_timeout) {
                 tracing::info!("Browser idle for {idle_timeout:?} — recycling");
                 let _ = watch_tx.send(BrowserCommand::Shutdown).await;
                 break;
@@ -1454,6 +1454,15 @@ fn active_backend_label() -> String {
     }
 }
 
+/// Whether a watchdog recycles the browser now. Only a browser that is up can
+/// be idle: while it is still starting the clock has no meaning yet. With a
+/// short timeout and a slow boot the wry watchdog, which runs from the moment
+/// the lease is taken, shut the browser down the moment it came up (measured
+/// by the idle test on a loaded host: 1 s timeout, 30 s boot, never connected).
+fn should_recycle(connected: bool, idle_for: Duration, idle_timeout: Duration) -> bool {
+    connected && !idle_timeout.is_zero() && idle_for >= idle_timeout
+}
+
 /// One watchdog interval, or an early return: false once the dispatch loop
 /// has dropped its receiver, i.e. the browser this watchdog belongs to is
 /// gone. Both backends go through here. A watchdog that outlives its browser
@@ -1506,15 +1515,16 @@ async fn spawn_wry(
     let watch_lease = lease.clone();
     let watch_activity = Arc::clone(&last_activity);
     let watch_tx = cmd_tx.clone();
+    let watch_connected = Arc::clone(&connected);
+    let idle_timeout = Duration::from_secs(idle_secs);
     tokio::spawn(async move {
         loop {
             if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {
                 break;
             }
             watch_lease.refresh();
-            if idle_secs != 0
-                && watch_activity.lock().await.elapsed() >= Duration::from_secs(idle_secs)
-            {
+            let up = *watch_connected.read().await;
+            if should_recycle(up, watch_activity.lock().await.elapsed(), idle_timeout) {
                 tracing::info!(idle_secs, "idle timeout — closing the webview");
                 let _ = watch_tx.send(BrowserCommand::Shutdown).await;
                 break;
@@ -1528,12 +1538,20 @@ async fn spawn_wry(
         );
     }
     let viewport = (DEFAULT_VIEWPORT_W, DEFAULT_VIEWPORT_H);
-    let driver = crate::wry_backend::WryDriver::new(crate::wry_backend::WryOptions {
+    // start(), not new(): the build blocks for as long as the webview takes to
+    // come up, and on a runtime thread that froze the watchdog spawned above
+    // until the build was over — the lease went stale while the browser was
+    // still starting, and a second process took the slot (measured).
+    let driver = crate::wry_backend::WryDriver::start(crate::wry_backend::WryOptions {
         viewport: Some(viewport),
         profile_dir: opts.profile_dir.clone(),
         user_agent: None,
         url: Some(base_url),
-    })?;
+    })
+    .await?;
+    // The idle clock starts now, not when the spawn began: the watchdog has
+    // been running (and refreshing the lease) since before the build.
+    *last_activity.lock().await = Instant::now();
     *connected.write().await = true;
     tracing::info!(backend = "wry", "webview ready");
 
@@ -4015,6 +4033,42 @@ mod tests {
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// MUT:idle-during-boot -- drop the "connected" condition and a browser that
+    /// is still starting is recycled the moment it comes up whenever the boot
+    /// outlasts the timeout.
+    #[test]
+    fn a_browser_that_is_still_starting_is_never_idle() {
+        use std::time::Duration;
+        let timeout = Duration::from_secs(1);
+        assert!(!super::should_recycle(
+            false,
+            Duration::from_secs(300),
+            timeout
+        ));
+        assert!(super::should_recycle(true, Duration::from_secs(2), timeout));
+        // Zero disables, for a browser that is up.
+        assert!(!super::should_recycle(
+            true,
+            Duration::from_secs(300),
+            Duration::ZERO
+        ));
+    }
+
+    /// The tick's own test says nothing about the two loops that must call it:
+    /// a mutation review reverted the Chromium loop to a plain sleep and every
+    /// test stayed green. So the call sites are pinned where they live — a
+    /// count over this file's source, of the one spelling a loop uses.
+    /// MUT:watchdog-call-sites -- replace either loop's tick with a sleep and
+    /// the count drops.
+    #[test]
+    fn both_watchdogs_wait_through_the_shared_tick() {
+        let source = include_str!("engine.rs");
+        // Up to the test module: this test's own spelling of the call would
+        // otherwise count.
+        let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
+        assert_eq!(code.matches("if !watchdog_tick(&watch_tx").count(), 2);
+    }
 
     /// MUT:watchdog-exit -- let the tick wait out its interval regardless of
     /// the receiver, and this only ends at the test's own bound (or never).

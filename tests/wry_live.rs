@@ -11,7 +11,9 @@
 #![cfg(feature = "wry-backend")]
 
 use shirabe::wry_backend::{WryDriver, WryOptions};
+use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 // GTK initialises once per process, so every test shares one driver.
 fn driver() -> &'static WryDriver {
@@ -142,4 +144,60 @@ fn unimplemented_methods_name_themselves() {
             .await
             .expect("the plain viewport capture is served");
     });
+}
+
+/// Building the webview must not freeze the async runtime it is started from.
+///
+/// `WryDriver::new` blocks for as long as the build takes. Called on a runtime
+/// thread, that froze the tab-lease watchdog spawned just before it: first
+/// polled when the build ended, thirty seconds later, the lease long stale.
+/// `start` runs the build on the blocking pool instead. This runs on a
+/// single-threaded runtime — the case where a blocked thread is a blocked
+/// runtime — with a heartbeat ticking every 50 ms, and counts the ticks that
+/// land while the build is under way.
+///
+/// MUT:runtime-freeze -- call `WryDriver::new` from the async context again
+/// and the heartbeat cannot tick: next to none land during the build.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn wry_build_does_not_freeze_the_runtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A real build: tear the process-wide webview down first.
+    let _ = driver()
+        .command("Browser.close", serde_json::json!({}))
+        .await;
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let began = Instant::now();
+    let driver = WryDriver::start(WryOptions {
+        viewport: Some((1280, 720)),
+        profile_dir: None,
+        user_agent: None,
+        url: None,
+    })
+    .await
+    .expect("the webview comes up");
+    let elapsed = began.elapsed();
+    heartbeat.abort();
+    let ticks = ticks.load(Ordering::SeqCst);
+    assert!(
+        ticks >= 10,
+        "the runtime was frozen for {elapsed:?}: {ticks} heartbeat ticks"
+    );
+    assert!(
+        driver
+            .command(
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": "(() => 1)()" })
+            )
+            .await
+            .is_ok()
+    );
 }

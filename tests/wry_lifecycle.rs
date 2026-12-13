@@ -25,7 +25,27 @@ async fn get(port: u16, path: &str) -> Value {
         .unwrap_or_else(|e| panic!("GET {path} body: {e}"))
 }
 
+/// One call, retried while the browser is still starting. The engine answers
+/// that within its boot wait instead of stalling for the boot, and on a loaded
+/// host the boot outlasts the wait (measured: 15-125 s under a load of 50); a
+/// caller that can wait simply asks again. The tests about the first answer
+/// use post_once.
 async fn post(port: u16, path: &str, body: Value) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let reply = post_once(port, path, body.clone()).await;
+        let told = reply["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still starting");
+        if !told || Instant::now() >= deadline {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn post_once(port: u16, path: &str, body: Value) -> Value {
     let url = format!("http://127.0.0.1:{port}{path}");
     let reply = reqwest::Client::new()
         .post(&url)
@@ -53,7 +73,7 @@ async fn serve(port: u16) {
         };
         let _ = shirabe::start_debug_server(cfg, port).await;
     });
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let probe = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}/health"))
@@ -112,7 +132,7 @@ async fn teardown_webview() {
 
 /// Wait until the browser is connected, as /info reports it.
 async fn wait_connected(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         let info = get(port, "/info").await;
         if info["data"]["browser_connected"] == json!(true) {
@@ -357,7 +377,7 @@ async fn calls_during_boot_wait_for_one_browser() {
     for _ in 0..5 {
         calls.push(tokio::spawn(async move {
             let began = std::time::Instant::now();
-            let answer = post(
+            let answer = post_once(
                 port,
                 "/evaluate",
                 json!({ "expression": "(() => 6 * 7)()" }),
@@ -366,6 +386,24 @@ async fn calls_during_boot_wait_for_one_browser() {
             (answer, began.elapsed())
         }));
     }
+    // While the boot is under way, the slot it took must stay taken: the
+    // lease is refreshed from the moment it is acquired (the build used to
+    // block the runtime thread the watchdog was spawned from, so the entry
+    // went stale and a second process could take the slot). /info sends
+    // nothing to a browser that is not connected, so polling it is safe here.
+    let probe = tokio::spawn(async move {
+        let mut lowest = usize::MAX;
+        loop {
+            let info = get(port, "/info").await;
+            if info["data"]["browser_connected"] == json!(true) {
+                break lowest;
+            }
+            if let Some(used) = info["data"]["tabs_used"].as_u64() {
+                lowest = lowest.min(used as usize);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
     for call in calls {
         let (answer, elapsed) = call.await.unwrap();
         let served = answer["data"]["result"] == json!(42);
@@ -383,6 +421,11 @@ async fn calls_during_boot_wait_for_one_browser() {
         );
     }
     wait_connected(port).await;
+    let lowest = probe.await.unwrap();
+    assert_eq!(
+        lowest, 1,
+        "a booting browser must hold its tab slot throughout"
+    );
     let info = get(port, "/info").await;
     assert_eq!(
         info["data"]["tabs_used"],
@@ -439,7 +482,7 @@ async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let began = std::time::Instant::now();
-    let reply = post(
+    let reply = post_once(
         port,
         "/evaluate",
         json!({ "expression": "(() => 6 * 7)()" }),
@@ -467,4 +510,58 @@ async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
     )
     .await;
     assert_eq!(again["data"]["result"], json!(42), "{again}");
+}
+
+/// After a failed spawn the engine label reads "none"; a later successful
+/// spawn must put the backend's name back. Only the failure half was pinned:
+/// a mutation review set the label on failure alone and every suite stayed
+/// green.
+///
+/// MUT:label-on-success -- set the label only when the spawn fails, and /info
+/// still says "none" after the restart that worked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn a_successful_restart_puts_the_engine_label_back() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SHIRABE_PROFILE_DIR", value),
+                    None => std::env::remove_var("SHIRABE_PROFILE_DIR"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("SHIRABE_PROFILE_DIR"));
+    // A profile directory the policy refuses: every spawn fails, by name.
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe { std::env::set_var("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner") };
+    let port = free_port();
+    serve(port).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let info = get(port, "/info").await;
+        if info["data"]["browser_engine"] == json!("none") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refused profile never reached /info: {info}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The operator fixes the configuration; the next spawn must succeed,
+    // and the label must say so.
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("SHIRABE_PROFILE_DIR") };
+    let restarted = post(port, "/browser/restart", json!({})).await;
+    assert_eq!(restarted["data"]["started"], json!(true), "{restarted}");
+    let info = get(port, "/info").await;
+    assert_eq!(info["data"]["browser_engine"], json!("wry"), "{info}");
+    assert_eq!(info["data"]["browser_connected"], json!(true), "{info}");
 }

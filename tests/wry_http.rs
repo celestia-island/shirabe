@@ -39,7 +39,26 @@ fn isolate_lease() {
     });
 }
 
+/// One call, retried while the browser is still starting. The engine answers
+/// that within its boot wait rather than stalling for the boot, and on a
+/// loaded host the boot outlasts the wait (measured: over 20 s under a load
+/// of 50) — a caller that can wait simply asks again.
 async fn post(path: &str, body: Value) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let reply = post_once(path, body.clone()).await;
+        let told = reply["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still starting");
+        if !told || Instant::now() >= deadline {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn post_once(path: &str, body: Value) -> Value {
     let url = format!("http://127.0.0.1:{}{path}", port());
     let raw = reqwest::Client::new()
         .post(&url)
