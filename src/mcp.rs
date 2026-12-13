@@ -51,11 +51,14 @@ impl Server {
 
     /// The debug API's base URL, waited for.
     ///
-    /// The MCP face binds before the debug server behind it has been seen
-    /// healthy, and a call landing in that window — a second or so: a
-    /// container smoke sent its first page call 1.2 s after start and hit it —
-    /// used to fail with "not running" as though the engine were down for
-    /// good. It is a transient state, so it is waited for here, bounded.
+    /// The MCP face binds before the debug server behind it answers, and a
+    /// call landing in that window — a fraction of a second — used to fail
+    /// with "not running" as though the engine were down for good. That is
+    /// a transient state, so it is waited for here, bounded. (This is the
+    /// short window only. The browser's own boot can take thirty seconds on
+    /// a loaded machine; a call that lands in that one is handled by the
+    /// debug API, which waits a bounded time and then says the browser is
+    /// still starting.)
     async fn ensure_up(&self) -> Result<String, McpError> {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -79,13 +82,16 @@ impl Server {
     /// Asks /engine, not /info: /info queries the browser for its viewport,
     /// which counts as activity, so a health check built on it would keep an
     /// idle browser from ever being recycled.
-    async fn engine_state(&self) -> Option<(String, bool)> {
+    async fn engine_state(&self) -> Option<(String, bool, bool)> {
         let report = self.http_get("engine", &[]).await.ok()?;
         let data = report.get("data")?;
         let engine = data.get("engine").and_then(Value::as_str)?;
         Some((
             engine.to_string(),
             data.get("connected").and_then(Value::as_bool)?,
+            data.get("starting")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         ))
     }
 
@@ -979,11 +985,13 @@ const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
 /// panicked at boot still passed an initialize + tools/list smoke. So the
 /// answer carries the engine. "none" means an attempt to start the browser
 /// has failed, and that is a 503 — a health check then reads unhealthy
-/// instead of "up because the listener is fine". An engine that was
+/// instead of "up because the listener is fine". An engine that is being
+/// brought up right now is "starting": 200, so a health check stays calm
+/// and a smoke knows to wait before its first page call. An engine that was
 /// recycled for idling is down but has not failed: 200, with connected
 /// false, and nothing here wakes it.
 fn health_answer(
-    engine: Option<(String, bool)>,
+    engine: Option<(String, bool, bool)>,
     face_age: Duration,
 ) -> (axum::http::StatusCode, Value) {
     use axum::http::StatusCode;
@@ -997,11 +1005,15 @@ fn health_answer(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": null, "connected": false }),
         ),
-        Some((label, _)) if label == "none" => (
+        Some((label, _, true)) => (
+            StatusCode::OK,
+            json!({ "status": "starting", "engine": label, "connected": false }),
+        ),
+        Some((label, _, _)) if label == "none" => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": "none", "connected": false }),
         ),
-        Some((label, connected)) => (
+        Some((label, connected, _)) => (
             StatusCode::OK,
             json!({ "status": "ok", "engine": label, "connected": connected }),
         ),
@@ -1098,16 +1110,26 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], json!("unavailable"));
 
-        let (status, body) = super::health_answer(Some(("none".into(), false)), Duration::ZERO);
+        let (status, body) =
+            super::health_answer(Some(("none".into(), false, false)), Duration::ZERO);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["engine"], json!("none"));
 
         // Idle: down, not failed — healthy, and it says the browser is down.
-        let (status, body) = super::health_answer(Some(("wry".into(), false)), Duration::ZERO);
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), false, false)), Duration::ZERO);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["connected"], json!(false));
 
-        let (status, body) = super::health_answer(Some(("wry".into(), true)), Duration::ZERO);
+        // Being brought up right now: healthy, and it says so — a smoke waits
+        // for "ok" before its first page call.
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), false, true)), Duration::ZERO);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), true, false)), Duration::ZERO);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["connected"], json!(true));
     }

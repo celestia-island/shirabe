@@ -334,9 +334,11 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
 }
 
-/// Calls that land while the browser is still booting wait for it and share
-/// it: the boot holds the same lock ensure_browser takes, so none of them
-/// starts a browser of its own.
+/// Calls that land while the browser is still booting share it: none starts
+/// a second browser, and none stalls for the whole boot. Each is either
+/// served once the boot is done or told, within the boot wait, that the
+/// browser is still starting — on a loaded machine the boot can outlast the
+/// wait, and then that is the honest answer.
 ///
 /// MUT:boot-race -- let the boot run without browser_lock, and the calls that
 /// arrive during it each take a tab slot and spawn; past the cap they are
@@ -354,18 +356,31 @@ async fn calls_during_boot_wait_for_one_browser() {
     let mut calls = Vec::new();
     for _ in 0..5 {
         calls.push(tokio::spawn(async move {
-            post(
+            let began = std::time::Instant::now();
+            let answer = post(
                 port,
                 "/evaluate",
                 json!({ "expression": "(() => 6 * 7)()" }),
             )
-            .await
+            .await;
+            (answer, began.elapsed())
         }));
     }
     for call in calls {
-        let answer = call.await.unwrap();
-        assert_eq!(answer["ok"], json!(true), "{answer}");
-        assert_eq!(answer["data"]["result"], json!(42), "{answer}");
+        let (answer, elapsed) = call.await.unwrap();
+        let served = answer["data"]["result"] == json!(42);
+        let told = answer["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still starting");
+        assert!(
+            served || told,
+            "every call must be served or told the browser is still starting: {answer}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(26),
+            "no call may wait for the whole boot: {elapsed:?}"
+        );
     }
     wait_connected(port).await;
     let info = get(port, "/info").await;
@@ -374,4 +389,82 @@ async fn calls_during_boot_wait_for_one_browser() {
         json!(1),
         "every call must have shared the one browser: {info}"
     );
+}
+
+/// A call that lands while the browser is being brought up is answered within
+/// the boot wait, with the engine's own "still starting", instead of stalling
+/// until the caller's timeout reports a transport failure (measured on a
+/// loaded machine: a call sent 1.2 s after start died at the caller's 30 s in
+/// four runs out of five). The wait is set to zero here so the answer is due
+/// at once; the boot itself is not rushed.
+///
+/// MUT:boot-wait -- wait for the lock unbounded again and this call only ends
+/// when the boot does.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SHIRABE_BOOT_WAIT_SECS", value),
+                    None => std::env::remove_var("SHIRABE_BOOT_WAIT_SECS"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("SHIRABE_BOOT_WAIT_SECS"));
+    // SAFETY: set before this test's server starts; the suite runs one test
+    // at a time.
+    unsafe { std::env::set_var("SHIRABE_BOOT_WAIT_SECS", "0") };
+    let port = free_port();
+    serve(port).await;
+    // Wait until the engine reports a browser being brought up: the boot
+    // holds the browser lock from the moment it starts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = get(port, "/engine").await;
+        if state["data"]["starting"] == json!(true) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the boot was never seen starting: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let began = std::time::Instant::now();
+    let reply = post(
+        port,
+        "/evaluate",
+        json!({ "expression": "(() => 6 * 7)()" }),
+    )
+    .await;
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "with no wait to spend, the answer is due at once: {elapsed:?}"
+    );
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("still starting"),
+        "{reply}"
+    );
+    // The boot finishes on its own and the next call is served.
+    wait_connected(port).await;
+    let again = post(
+        port,
+        "/evaluate",
+        json!({ "expression": "(() => 6 * 7)()" }),
+    )
+    .await;
+    assert_eq!(again["data"]["result"], json!(42), "{again}");
 }

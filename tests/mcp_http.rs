@@ -475,3 +475,39 @@ fn health_says_so_when_no_browser_can_be_had() {
         std::thread::sleep(Duration::from_millis(250));
     }
 }
+
+/// A page call sent as early as a node would send it — right after the face
+/// answers — comes back within the node's own budget: served, if the boot is
+/// quick, or told the browser is still starting. Never a transport failure
+/// at the caller's 30 s, which is what a call that waited for the whole boot
+/// used to become.
+///
+/// MUT:boot-wait -- let the debug API wait for the boot unbounded and this
+/// call outlives the budget.
+#[cfg(feature = "wry-backend")]
+#[test]
+#[ignore = "needs a display; run with xvfb-run"]
+fn a_page_call_during_the_boot_is_answered_within_the_nodes_budget() {
+    let (_server, port) = Server::start(None);
+    wait_face(port, None);
+    let began = Instant::now();
+    let answer = call(
+        port,
+        "browser_evaluate",
+        json!({ "function": "(() => 6 * 7)()" }),
+    );
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(28),
+        "the node gives a call 30 s; this took {elapsed:?}: {answer}"
+    );
+    let served = answer["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("42");
+    let told = answer["error"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .contains("still starting");
+    assert!(served || told, "{answer}");
+}

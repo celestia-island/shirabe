@@ -2964,21 +2964,87 @@ async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<Bro
     }
 }
 
+/// How long a request waits for a browser that is still starting before it is
+/// told so. The node that calls this engine gives a tool call thirty seconds;
+/// a boot can take longer than that on a loaded machine, and a request that
+/// waited for the whole boot used to die at the caller's timeout as a
+/// transport failure, with nothing said about the engine.
+fn boot_wait() -> Duration {
+    std::env::var("SHIRABE_BOOT_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(20))
+}
+
+/// The connected browser, if there is one right now.
+async fn connected_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
+    let b = state.browser.read().await.as_ref().cloned()?;
+    b.is_connected().await.then_some(b)
+}
+
 /// Return the live browser, lazily restarting it when it is missing or dead
 /// (idle recycle, memory crash, manual close, backend failure, …).
+///
+/// Never waits longer than [`boot_wait`] for a browser that is still
+/// starting. A spawn happens in the background under the same lock the boot
+/// and the restart handler hold, so a request that lands while one is under
+/// way waits a little and either gets the browser or is told that it is still
+/// coming — an answer the caller can act on, within its own budget. Waiting
+/// for the lock unbounded made such a request stall for the whole boot
+/// (measured on a loaded machine: a call sent 1.2 s after start died at the
+/// caller's 30 s timeout in four runs out of five, as an HTTP failure).
 async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
-    let _guard = state.browser_lock.lock().await;
-    if let Some(b) = state.browser.read().await.as_ref() {
-        if b.is_connected().await {
-            return Some(b.clone());
+    let deadline = tokio::time::Instant::now() + boot_wait();
+    let mut spawn_started = false;
+    loop {
+        if let Some(b) = connected_browser(state).await {
+            return Some(b);
+        }
+        if !spawn_started {
+            match tokio::time::timeout_at(deadline, Arc::clone(&state.browser_lock).lock_owned())
+                .await
+            {
+                // The lock was free: nobody is starting a browser, so this
+                // request starts one, and does not wait for it here.
+                Ok(guard) => {
+                    if let Some(b) = connected_browser(state).await {
+                        return Some(b);
+                    }
+                    // Dead or missing: drop the stale handle (releases its tab
+                    // slot) and spawn a replacement under the lease.
+                    state.browser.write().await.take();
+                    *state.spawn_error.write().await = None;
+                    let boot_state = state.clone();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let handle = spawn_with_guard(&boot_state, false).await;
+                        *boot_state.browser.write().await = handle;
+                    });
+                    spawn_started = true;
+                }
+                // Still locked: a boot or a restart is under way and the wait
+                // is over.
+                Err(_) => break,
+            }
+        } else if state.spawn_error.read().await.is_some() {
+            // The spawn this request started has finished, and it failed:
+            // report why rather than "still starting".
+            return None;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
-    // Dead or missing: drop the stale handle (releases its tab slot) and
-    // spawn a replacement under the lease.
-    state.browser.write().await.take();
-    let handle = spawn_with_guard(state, false).await;
-    *state.browser.write().await = handle.clone();
-    handle
+    if let Some(b) = connected_browser(state).await {
+        return Some(b);
+    }
+    *state.spawn_error.write().await = Some(format!(
+        "the browser is still starting (waited {} s); call again shortly",
+        boot_wait().as_secs()
+    ));
+    None
 }
 
 /// The most recent spawn failure, or a generic message.
@@ -3088,6 +3154,9 @@ async fn health_handler(State(state): State<DebugState>) -> impl IntoResponse {
 /// Unlike `/info` this sends nothing to the browser. /info asks it for its viewport,
 /// which counts as activity, so a periodic probe built on /info would keep an
 /// idle browser from ever being recycled. A health check polls this instead.
+/// `starting` is true while a browser is being brought up: the MCP face turns
+/// it into status "starting", which is what a smoke waits out before its first
+/// page call.
 async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
     let br = state.browser.read().await.clone();
     let connected = match br {
@@ -3097,6 +3166,10 @@ async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
     ResponseJson(ApiResponse::ok(serde_json::json!({
         "engine": state.engine_label(),
         "connected": connected,
+        // Someone holds the browser lock without a connected browser to show:
+        // the boot, a restart, or a spawn a request started. Reading the lock
+        // is all it takes — no state to keep in step.
+        "starting": connected == false && state.browser_lock.try_lock().is_err(),
     })))
 }
 
