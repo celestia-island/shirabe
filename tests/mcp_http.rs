@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Server(Child);
+struct Server(Child, std::path::PathBuf);
 
 impl Server {
     fn start(token: Option<&str>) -> (Self, u16) {
@@ -69,8 +69,18 @@ impl Server {
         for (name, value) in env {
             cmd.env(name, value);
         }
-        let child = cmd.spawn().expect("spawn shirabe mcp --http");
-        (Self(child), port)
+        // The child's stderr goes to a file of its own: if it dies before its
+        // face is up, the test says why instead of waiting out its deadline.
+        let log = std::env::temp_dir().join(format!(
+            "shirabe-mcp-http-{}-{port}.log",
+            std::process::id()
+        ));
+        let err = std::fs::File::create(&log).expect("create the server's stderr log");
+        let child = cmd
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("spawn shirabe mcp --http");
+        (Self(child, log), port)
     }
 }
 
@@ -159,8 +169,19 @@ fn body_after_headers(response: &str) -> String {
 /// Wait until the face answers an MCP request. Deliberately not /health:
 /// where no display exists no browser can ever come up, /health says so with
 /// a 503, and the protocol tests below need only the face.
-fn wait_face(port: u16, token: Option<&str>) {
+fn wait_face(server: &mut Server, port: u16, token: Option<&str>) {
     let deadline = Instant::now() + Duration::from_secs(90);
+    // A server that exits never gets a face: say so at once, with what it
+    // printed, rather than after the deadline (one run in ten spent all of
+    // it here without a word).
+    let gone = |server: &mut Server| -> Option<String> {
+        let status = server
+            .0
+            .try_wait()
+            .expect("the server is ours to wait on")?;
+        let said = std::fs::read_to_string(&server.1).unwrap_or_default();
+        Some(format!("exited with {status}; it said: {}", said.trim()))
+    };
     // The full JSON-RPC envelope, as post() builds it (initialize() alone is
     // only the params: sent bare, the face answers that the body is not a
     // JSON-RPC message — which is how that mistake was found).
@@ -168,6 +189,9 @@ fn wait_face(port: u16, token: Option<&str>) {
         .to_string();
     let mut last = String::from("no answer at all");
     while Instant::now() < deadline {
+        if let Some(why) = gone(server) {
+            panic!("the mcp server on :{port} {why}");
+        }
         // Not post(): the face has not bound yet on the first polls, and a
         // refused connection is the expected state, not a failure.
         let auth = token
@@ -185,7 +209,10 @@ fn wait_face(port: u16, token: Option<&str>) {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    panic!("the mcp face never answered on :{port}; last answer: {last}");
+    let why = gone(server)
+        .map(|w| format!("; the server {w}"))
+        .unwrap_or_default();
+    panic!("the mcp face never answered on :{port}; last answer: {last}{why}");
 }
 
 fn health(port: u16) -> u16 {
@@ -217,8 +244,8 @@ fn initialize() -> Value {
 /// request of each pair is refused for lack of a session id.
 #[test]
 fn node_sequence_works_without_sessions() {
-    let (_server, port) = Server::start(None);
-    wait_face(port, None);
+    let (mut _server, port) = Server::start(None);
+    wait_face(&mut _server, port, None);
 
     let (status, init) = post(port, "initialize", initialize(), 1, None);
     assert_eq!(status, 200, "initialize: {init}");
@@ -266,8 +293,8 @@ fn node_sequence_works_without_sessions() {
 /// MUT:bearer — drop the authorization check and the 401s become 200s.
 #[test]
 fn bearer_gates_mcp_but_not_health() {
-    let (_server, port) = Server::start(Some("s3cret"));
-    wait_face(port, Some("s3cret"));
+    let (mut _server, port) = Server::start(Some("s3cret"));
+    wait_face(&mut _server, port, Some("s3cret"));
     assert_ne!(
         health(port),
         401,
@@ -291,8 +318,8 @@ fn bearer_gates_mcp_but_not_health() {
 /// first status is 403; stop applying the list at all and the third is 200.
 #[test]
 fn an_extra_allowed_host_is_admitted_and_others_are_not() {
-    let (_server, port) = Server::start_with(None, Some("engine.internal, 192.0.2.9"));
-    wait_face(port, None);
+    let (mut _server, port) = Server::start_with(None, Some("engine.internal, 192.0.2.9"));
+    wait_face(&mut _server, port, None);
     let body =
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }).to_string();
     let status_as = |host: &str| {
@@ -322,9 +349,9 @@ fn an_extra_allowed_host_is_admitted_and_others_are_not() {
 /// spawn_with_guard sets the label, and this reads 200 for the full minute.
 #[test]
 fn health_reports_a_refused_profile_directory() {
-    let (_server, port) =
+    let (mut _server, port) =
         Server::start_with_env(None, None, &[("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner")]);
-    wait_face(port, None);
+    wait_face(&mut _server, port, None);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, report) = health_body(port);
@@ -399,8 +426,8 @@ fn wait_for_page(port: u16) {
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn a_refused_action_is_an_error_not_a_success() {
-    let (_server, port) = Server::start(None);
-    wait_face(port, None);
+    let (mut _server, port) = Server::start(None);
+    wait_face(&mut _server, port, None);
     wait_for_page(port);
 
     // With a browser up, /health is 200 and names the engine.
@@ -457,8 +484,8 @@ fn health_says_so_when_no_browser_can_be_had() {
         eprintln!("skipping: a display is available, so a browser can be had");
         return;
     }
-    let (_server, port) = Server::start(None);
-    wait_face(port, None);
+    let (mut _server, port) = Server::start(None);
+    wait_face(&mut _server, port, None);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (status, report) = health_body(port);
@@ -488,8 +515,8 @@ fn health_says_so_when_no_browser_can_be_had() {
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn a_page_call_during_the_boot_is_answered_within_the_nodes_budget() {
-    let (_server, port) = Server::start(None);
-    wait_face(port, None);
+    let (mut _server, port) = Server::start(None);
+    wait_face(&mut _server, port, None);
     let began = Instant::now();
     let answer = call(
         port,
@@ -509,5 +536,7 @@ fn a_page_call_during_the_boot_is_answered_within_the_nodes_budget() {
         .as_str()
         .unwrap_or("")
         .contains("still starting");
+    // Seen once in ten whole-file runs and not since: neither answer, within
+    // the budget. Whatever it was, the next failure will show it.
     assert!(served || told, "{answer}");
 }

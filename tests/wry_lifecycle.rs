@@ -319,11 +319,18 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     // SAFETY: set before this test's server starts; the suite runs one test
     // at a time, and every server of an earlier test read the variable when
     // it spawned its browser.
-    unsafe { std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", "1") };
+    unsafe { std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", "5") };
     let port = free_port();
     serve(port).await;
-
-    // Just-up is not idle: the idle clock starts when the browser is ready,    // not when the spawn began. Three mutations that removed that reset
+    wait_connected(port).await;
+    // The timeout is longer than the watchdog's two-second tick on purpose.
+    // With one second, being recycled one to two seconds after coming up is
+    // the correct behaviour, and this window could not tell a fixed engine
+    // from a broken one. With five, a browser recycled inside three seconds
+    // of coming up has been idle for time it never had.
+    //
+    // Just-up is not idle: the idle clock starts when the browser is ready,
+    // not when the spawn began. Three mutations that removed that reset
     // survived the old test, which only looked at the browser after the fact.
     let up_at = std::time::Instant::now();
     while up_at.elapsed() < Duration::from_secs(3) {
@@ -340,7 +347,7 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
         assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    wait_connected(port).await;
+
     // Polled through /engine, which reads state alone. (/info asks the browser
     // for its viewport, which counts as activity: polled through /info, no
     // browser is ever idle for long.)
@@ -450,6 +457,19 @@ async fn calls_during_boot_wait_for_one_browser() {
         json!(1),
         "every call must have shared the one browser: {info}"
     );
+    // And once it is up, the same calls are served. The retrying post above is
+    // for "still starting" only, so on a host where every first answer was that
+    // — as one was, all eight at 20.09 s — "served" is asserted here and
+    // nowhere earlier; a refusal of another kind would still fail this.
+    for _ in 0..5 {
+        let served = post(
+            port,
+            "/evaluate",
+            json!({ "expression": "(() => 6 * 7)()" }),
+        )
+        .await;
+        assert_eq!(served["data"]["result"], json!(42), "{served}");
+    }
 }
 
 /// A call that lands while the browser is being brought up is answered within
@@ -579,7 +599,101 @@ async fn a_successful_restart_puts_the_engine_label_back() {
     unsafe { std::env::remove_var("SHIRABE_PROFILE_DIR") };
     let restarted = post(port, "/browser/restart", json!({})).await;
     assert_eq!(restarted["data"]["started"], json!(true), "{restarted}");
+    // The restart answers within the request budget; on a slow host the browser
+    // is still coming up when it does (pending: true), so wait for it.
+    wait_connected(port).await;
     let info = get(port, "/info").await;
     assert_eq!(info["data"]["browser_engine"], json!("wry"), "{info}");
     assert_eq!(info["data"]["browser_connected"], json!(true), "{info}");
+}
+
+/// Close and restart, called while a browser is being brought up, are answered
+/// within the boot wait — told the browser is still starting — instead of
+/// sitting behind the boot until the caller's own timeout reports a transport
+/// failure. Measured before this: a close during a boot took 30 s and failed
+/// as an HTTP error, where the same call takes 22 ms once the browser is up;
+/// so did the init tool, whose restart waited through the whole boot.
+///
+/// MUT:close-bounded, MUT:restart-bounded -- take the lock unbounded in
+/// either handler and that call again ends at the caller's timeout.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SHIRABE_BOOT_WAIT_SECS", value),
+                    None => std::env::remove_var("SHIRABE_BOOT_WAIT_SECS"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("SHIRABE_BOOT_WAIT_SECS"));
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe { std::env::set_var("SHIRABE_BOOT_WAIT_SECS", "0") };
+    let port = free_port();
+    serve(port).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = get(port, "/engine").await;
+        if state["data"]["starting"] == json!(true) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the boot was never seen starting: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for (path, body) in [
+        ("/browser/close", json!({})),
+        ("/browser/restart", json!({ "override": false })),
+    ] {
+        let began = std::time::Instant::now();
+        let reply = post_once(port, path, body).await;
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "{path}: with no wait to spend the answer is due at once: {elapsed:?}"
+        );
+        assert_eq!(reply["ok"], json!(false), "{path}: {reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("still starting"),
+            "{path}: {reply}"
+        );
+    }
+    // The boot finishes on its own, and both calls then do their work.
+    wait_connected(port).await;
+    let closed = post(port, "/browser/close", json!({})).await;
+    assert_eq!(closed["data"]["closed"], json!(true), "{closed}");
+    // A restart with the lock free starts the new browser in the background
+    // and answers at once: with no wait to spend, it says the browser is
+    // still coming up rather than sitting through the boot (measured before:
+    // the init tool, 30 s, the node's whole budget).
+    let began = std::time::Instant::now();
+    let restarted = post_once(port, "/browser/restart", json!({})).await;
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the restart must answer within the wait, not the boot: {elapsed:?}"
+    );
+    assert_eq!(restarted["data"]["started"], json!(true), "{restarted}");
+    assert_eq!(restarted["data"]["pending"], json!(true), "{restarted}");
+    wait_connected(port).await;
+    let again = post(
+        port,
+        "/evaluate",
+        json!({ "expression": "(() => 6 * 7)()" }),
+    )
+    .await;
+    assert_eq!(again["data"]["result"], json!(42), "{again}");
 }

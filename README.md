@@ -197,6 +197,7 @@ the MCP server's env configuration — but the defaults are deliberately strict:
 |-----|---------|--------|
 | `SHIRABE_MAX_TABS` | `3` | Machine-wide cap on concurrent browsers (a cross-process lease file with heartbeat-based expiry). Exceeding it denies the spawn with a warning that names both remedies: pass `override=true` (tool/API) or close other browsers first. |
 | `SHIRABE_IDLE_TIMEOUT_SECS` | `300` | A browser with no commands for this long is recycled (killed, slot released). `0` disables. The next tool call lazily restarts it. |
+| `SHIRABE_BOOT_WAIT_SECS` | `20` | How long a request that needs a browser waits for one that is still starting, then answers 503 `the browser is still starting` instead of stalling for the boot (which can outlast a caller's own timeout on a loaded host). `0` answers at once; values above `300` are read as `300`. |
 | `SHIRABE_TAB_MEM_LIMIT_MB` | `150` | Per-tab JS-heap ceiling; the tab is force-crashed (`Page.crash`) when exceeded. `0` disables. |
 | `SHIRABE_FPS_CAP` | `15` | `requestAnimationFrame` throttled to this many callbacks/sec on every page. `0` disables. |
 | `SHIRABE_DISABLE_PERF_LOCKS` | unset | `1` / `true` turns the memory ceiling and fps cap off in one go. |

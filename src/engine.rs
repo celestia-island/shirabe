@@ -2763,6 +2763,10 @@ struct DebugState {
     spawn_error: Arc<RwLock<Option<String>>>,
     /// Serialises spawn/close/restart so a lazy restart can't race a manual one.
     browser_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Spawns in flight, from any caller. /engine reports `starting` from this:
+    /// it says a browser is being brought up, which the lock alone cannot (a
+    /// close holds the lock without starting anything).
+    spawns_in_progress: Arc<AtomicU64>,
     /// Shared, not cloned per handle: the browser boots in a background task
     /// that reports "none" on failure, and every clone of the state (the
     /// router's included) must see that write.
@@ -2832,6 +2836,7 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
         browser: Arc::new(RwLock::new(None)),
         spawn_error: Arc::new(RwLock::new(None)),
         browser_lock: Arc::new(tokio::sync::Mutex::new(())),
+        spawns_in_progress: Arc::new(AtomicU64::new(0)),
         browser_engine: Arc::new(std::sync::RwLock::new(String::new())),
         proxy: cfg.proxy.clone(),
         start_time: Instant::now(),
@@ -2921,6 +2926,14 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
 /// touched, and the MCP face's /health then called an engine that could
 /// never start a browser healthy, for good.
 async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
+    struct InFlight<'a>(&'a AtomicU64);
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
+    let _in_flight = InFlight(&state.spawns_in_progress);
     let spawned = spawn_attempt(state, tab_override).await;
     state.set_engine_label(if spawned.is_some() {
         active_backend_label()
@@ -2990,9 +3003,31 @@ async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<Bro
 fn boot_wait() -> Duration {
     std::env::var("SHIRABE_BOOT_WAIT_SECS")
         .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .map(Duration::from_secs)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        // Capped: a value near u64::MAX would overflow the instant arithmetic
+        // deadlines are built on, and panic the request task.
+        .map(|secs| Duration::from_secs(secs.min(300)))
         .unwrap_or(Duration::from_secs(20))
+}
+
+/// What a caller is told when the wait for a starting browser ran out.
+fn still_starting_message() -> String {
+    format!(
+        "the browser is still starting (waited {} s); call again shortly",
+        boot_wait().as_secs()
+    )
+}
+
+/// The browser lock, or an error once [`boot_wait`] has passed.
+///
+/// Every handler that takes the lock goes through here. Two that did not —
+/// close and restart — sat behind a boot until the caller's own timeout
+/// reported a transport failure (measured: 30 s, where the same calls take
+/// 22 ms once the browser is up).
+async fn lock_bounded(state: &DebugState) -> Result<tokio::sync::OwnedMutexGuard<()>, ()> {
+    tokio::time::timeout(boot_wait(), Arc::clone(&state.browser_lock).lock_owned())
+        .await
+        .map_err(|_| ())
 }
 
 /// The connected browser, if there is one right now.
@@ -3058,10 +3093,7 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
     if let Some(b) = connected_browser(state).await {
         return Some(b);
     }
-    *state.spawn_error.write().await = Some(format!(
-        "the browser is still starting (waited {} s); call again shortly",
-        boot_wait().as_secs()
-    ));
+    *state.spawn_error.write().await = Some(still_starting_message());
     None
 }
 
@@ -3101,16 +3133,31 @@ struct BrowserRestartRequest {
 /// POST /browser/close — kill Chrome and release its tab slot. The next
 /// browser command lazily restarts it.
 async fn browser_close_handler(State(state): State<DebugState>) -> impl IntoResponse {
-    let _guard = state.browser_lock.lock().await;
+    // MUT:close-bounded -- take the lock unbounded here and a close that lands
+    // during a boot again ends at the caller's timeout, not at the wait.
+    let _guard = match lock_bounded(&state).await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ResponseJson(ApiResponse::<serde_json::Value>::err(
+                    still_starting_message(),
+                )),
+            );
+        }
+    };
     let br = state.browser.write().await.take();
     let closed = br.is_some();
     if let Some(b) = br {
         b.shutdown().await;
     }
-    ResponseJson(ApiResponse::ok(serde_json::json!({
-        "closed": closed,
-        "tabs": tab_slots_json(),
-    })))
+    (
+        StatusCode::OK,
+        ResponseJson(ApiResponse::ok(serde_json::json!({
+            "closed": closed,
+            "tabs": tab_slots_json(),
+        }))),
+    )
 }
 
 /// POST /browser/restart — tear down the current browser (if any) and start a
@@ -3119,14 +3166,51 @@ async fn browser_restart_handler(
     State(state): State<DebugState>,
     Json(req): Json<BrowserRestartRequest>,
 ) -> impl IntoResponse {
-    let _guard = state.browser_lock.lock().await;
+    // The lock, bounded like every other taker of it.
+    let guard = match lock_bounded(&state).await {
+        Ok(guard) => guard,
+        Err(()) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ResponseJson(ApiResponse::<serde_json::Value>::err(
+                    still_starting_message(),
+                )),
+            );
+        }
+    };
     let old = state.browser.write().await.take();
     if let Some(b) = old {
         b.shutdown().await;
     }
-    match spawn_with_guard(&state, req.r#override).await {
-        Some(h) => {
-            *state.browser.write().await = Some(h);
+    // The new browser is started in the background, under the same lock, and
+    // this request waits for it only as long as a request may. Synchronous, a
+    // restart sat through the whole boot (measured: the init tool, 30 s, the
+    // node's entire budget). A failure that lands inside the wait — a refused
+    // profile, a missing backend — is still reported here, with its reason.
+    // MUT:restart-bounded -- await the spawn in the request again and a
+    // restart that lands in a boot ends at the caller's timeout.
+    let outcome = Arc::new(std::sync::Mutex::new(None::<bool>));
+    let slot = Arc::clone(&outcome);
+    let boot_state = state.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let handle = spawn_with_guard(&boot_state, req.r#override).await;
+        let up = handle.is_some();
+        *boot_state.browser.write().await = handle;
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(up);
+    });
+    let deadline = tokio::time::Instant::now() + boot_wait();
+    let spawned = loop {
+        if let Some(done) = *outcome.lock().unwrap_or_else(|p| p.into_inner()) {
+            break Some(done);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    match spawned {
+        Some(true) => {
             let (cap, used, _) = lease::snapshot();
             let warning = if req.r#override && used > cap {
                 Some(format!(
@@ -3140,12 +3224,24 @@ async fn browser_restart_handler(
                 StatusCode::OK,
                 ResponseJson(ApiResponse::ok(serde_json::json!({
                     "started": true,
+                    "pending": false,
                     "tabs": tab_slots_json(),
                     "warning": warning,
                 }))),
             )
         }
-        None => {
+        // Still starting when the wait ran out: it is being brought up, and
+        // the next request will find it, or say so again.
+        None => (
+            StatusCode::OK,
+            ResponseJson(ApiResponse::ok(serde_json::json!({
+                "started": true,
+                "pending": true,
+                "note": still_starting_message(),
+                "tabs": tab_slots_json(),
+            }))),
+        ),
+        Some(false) => {
             let msg = browser_error_text(&state).await;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3184,13 +3280,13 @@ async fn engine_handler(State(state): State<DebugState>) -> impl IntoResponse {
     ResponseJson(ApiResponse::ok(serde_json::json!({
         "engine": state.engine_label(),
         "connected": connected,
-        // Someone holds the browser lock without a connected browser to show:
-        // the boot, a restart, or a spawn a request started. Reading the lock
-        // is all it takes — no state to keep in step.
+        // A spawn is in flight (the boot, a restart, a spawn a request started).
+        // Counted where spawns happen, not read off the lock: a close holds the
+        // lock without starting anything.
         // MUT:starting-flag -- report it always false and a health check takes
         // a starting engine for a ready one; always true and one that is up
         // never looks ready.
-        "starting": !connected && state.browser_lock.try_lock().is_err(),
+        "starting": state.spawns_in_progress.load(Ordering::Relaxed) > 0,
     })))
 }
 
@@ -4079,6 +4175,13 @@ mod tests {
         // Up to the test module: this test's own spelling of the call would
         // otherwise count.
         let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
+        // Code only: a call that is commented out still spells the call, and a
+        // count over raw text stayed green with both loops commented out.
+        let code: String = code
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(code.matches("if !watchdog_tick(&watch_tx").count(), 2);
     }
 
