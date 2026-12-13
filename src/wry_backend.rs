@@ -214,7 +214,7 @@ impl WryDriver {
     pub async fn start(options: WryOptions) -> Result<Self, String> {
         tokio::task::spawn_blocking(move || {
             let _one_at_a_time = build_lock();
-            Self::new(options)
+            Self::new_locked(options)
         })
         .await
         .unwrap_or_else(|joined| {
@@ -241,6 +241,11 @@ impl WryDriver {
     }
 
     fn new_locked(options: WryOptions) -> Result<Self, String> {
+        // The caller holds the process-wide build lock. Taking it again here is
+        // a deadlock on a non-reentrant mutex, which is exactly what an earlier
+        // version of start() did by calling new() from inside the closure: every
+        // webview boot hung forever, and no suite said so until one was run.
+        // start() comes here directly; new() is the door for everyone else.
         let handle = loop_handle()?;
         let mut built = handle
             .built

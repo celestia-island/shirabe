@@ -176,13 +176,20 @@ async fn wry_build_does_not_freeze_the_runtime() {
         }
     });
     let began = Instant::now();
-    let driver = WryDriver::start(WryOptions {
-        viewport: Some((1280, 720)),
-        profile_dir: None,
-        user_agent: None,
-        url: None,
-    })
+    // Bounded: a build that never comes back must fail this test, not hang
+    // the suite. One did — start() re-took a lock it already held — and
+    // nothing said so for ten minutes.
+    let driver = tokio::time::timeout(
+        Duration::from_secs(180),
+        WryDriver::start(WryOptions {
+            viewport: Some((1280, 720)),
+            profile_dir: None,
+            user_agent: None,
+            url: None,
+        }),
+    )
     .await
+    .expect("the build never came back")
     .expect("the webview comes up");
     let elapsed = began.elapsed();
     heartbeat.abort();
