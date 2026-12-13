@@ -1551,6 +1551,8 @@ async fn spawn_wry(
     .await?;
     // The idle clock starts now, not when the spawn began: the watchdog has
     // been running (and refreshing the lease) since before the build.
+    // MUT:no-activity-reset -- delete this reset and a browser that took
+    // long to come up is recycled the moment it is up (the idle test sees it).
     *last_activity.lock().await = Instant::now();
     *connected.write().await = true;
     tracing::info!(backend = "wry", "webview ready");
@@ -3106,10 +3108,26 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
     // message about a start that was not happening (a reviewer probed it: the
     // wait ran out behind a lock no spawn held, and /engine said starting
     // false while /info said still starting).
-    if state.spawns_in_progress.load(Ordering::Relaxed) > 0 {
-        *state.spawn_error.write().await = Some(still_starting_message());
-    }
+    // MUT:still-starting-only-in-flight -- write "still starting" regardless
+    // of whether a spawn is in flight, and /info reports a start that is not
+    // happening over a real refusal.
+    let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;
+    let last = state.spawn_error.read().await.clone();
+    *state.spawn_error.write().await = Some(exhausted_wait_reason(last.as_deref(), in_flight));
     None
+}
+
+/// What /info says once a request's wait for a starting browser ran out:
+/// that it is still starting, but only while a spawn really is in flight —
+/// otherwise the last failure stands, or the plain fact that there is none.
+fn exhausted_wait_reason(last_failure: Option<&str>, spawn_in_flight: bool) -> String {
+    if spawn_in_flight {
+        still_starting_message()
+    } else {
+        last_failure
+            .map(str::to_string)
+            .unwrap_or_else(|| "No browser available".to_string())
+    }
 }
 
 /// The most recent spawn failure, or a generic message.
@@ -4147,6 +4165,23 @@ mod tests {
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
+    /// an unconditional "still starting", and the last two assertions fail.
+    #[test]
+    fn the_wait_running_out_says_still_starting_only_while_a_spawn_is_in_flight() {
+        let told = super::exhausted_wait_reason(None, true);
+        assert!(told.contains("still starting"), "{told}");
+        let stands = super::exhausted_wait_reason(Some("tab cap reached (1/1)"), false);
+        assert_eq!(stands, "tab cap reached (1/1)");
+        assert_eq!(
+            super::exhausted_wait_reason(None, false),
+            "No browser available"
+        );
+        // In flight, the start is the truth even over an older failure.
+        let starting = super::exhausted_wait_reason(Some("tab cap reached (1/1)"), true);
+        assert!(starting.contains("still starting"), "{starting}");
+    }
 
     /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
     /// request made with that value panics on the deadline arithmetic).

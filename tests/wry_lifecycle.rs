@@ -36,11 +36,105 @@ async fn get(port: u16, path: &str) -> Value {
 /// which an engine that answered "still starting" forever was asked through
 /// ten boots before any assertion ran (a reviewer's measurement).
 fn retry_budget() -> Duration {
-    std::env::var("SHIRABE_TEST_RETRY_SECS")
-        .ok()
+    retry_budget_from(std::env::var("SHIRABE_TEST_RETRY_SECS").ok().as_deref())
+}
+
+/// The budget from the variable's value; anything unreadable is the default.
+/// MUT:retry-budget -- change the default or ignore the variable, and the
+/// unit test below fails (a reviewer found neither pinned: 90 → 300 and an
+/// ignored variable both left every test green).
+fn retry_budget_from(value: Option<&str>) -> Duration {
+    value
         .and_then(|v| v.trim().parse().ok())
         .map(Duration::from_secs)
         .unwrap_or(Duration::from_secs(90))
+}
+
+/// A server that answers each connection with the next canned response and
+/// says nothing after the list is used up.
+fn canned(responses: Vec<(u16, &'static str)>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let head = match status {
+                200 => "HTTP/1.1 200 OK\r\n",
+                503 => "HTTP/1.1 503 Service Unavailable\r\n",
+                _ => "HTTP/1.1 400 Bad Request\r\n",
+            };
+            let _ = write!(
+                stream,
+                "{head}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+/// post_counted, on a server whose answers are known: it counts exactly the
+/// times it was told the browser is still starting, and stops at the first
+/// answer of any other kind — a served value, or a refusal that is not that.
+/// MUT:retry-count -- never increment, or count every answer, and the numbers
+/// are wrong. MUT:retry-any-error -- wait out a refusal of another kind and
+/// the second half runs into its deadline instead of returning at once.
+#[test]
+fn post_counted_counts_the_tolds_and_stops_at_anything_else() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rt = tokio::runtime::Runtime::new().expect("a runtime");
+    rt.block_on(async {
+        const TOLD: &str = r#"{"ok":false,"error":"the browser is still starting (waited 20 s); call again shortly"}"#;
+        const SERVED: &str = r#"{"ok":true,"data":{"result":42}}"#;
+        const REFUSED: &str = r#"{"ok":false,"error":"tab cap reached (1/1): close other browsers, or pass override"}"#;
+        let port = canned(vec![(503, TOLD), (503, TOLD), (503, TOLD), (200, SERVED)]);
+        let (reply, told) = post_counted(port, "/evaluate", json!({})).await;
+        assert_eq!(reply["data"]["result"], json!(42), "{reply}");
+        assert_eq!(told, 3);
+        let port = canned(vec![(400, REFUSED)]);
+        let began = Instant::now();
+        let (reply, told) = post_counted(port, "/evaluate", json!({})).await;
+        assert_eq!(told, 0, "{reply}");
+        assert!(
+            reply["error"].as_str().unwrap_or("").starts_with("tab cap reached"),
+            "{reply}"
+        );
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    });
+}
+
+#[test]
+fn the_retry_budget_reads_the_variable_and_defaults_to_ninety() {
+    assert_eq!(retry_budget_from(None), Duration::from_secs(90));
+    assert_eq!(
+        retry_budget_from(Some("not a number")),
+        Duration::from_secs(90)
+    );
+    assert_eq!(retry_budget_from(Some(" 3 ")), Duration::from_secs(3));
+    assert_eq!(retry_budget_from(Some("0")), Duration::ZERO);
+    // ...and the variable is what retry_budget() reads. The suite's other
+    // unit tests do not read it, and nothing else runs while they do.
+    struct Restore(Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: restored before any ignored test starts.
+            unsafe {
+                match &self.0 {
+                    Some(value) => std::env::set_var("SHIRABE_TEST_RETRY_SECS", value),
+                    None => std::env::remove_var("SHIRABE_TEST_RETRY_SECS"),
+                }
+            }
+        }
+    }
+    let _restore = Restore(std::env::var_os("SHIRABE_TEST_RETRY_SECS"));
+    // SAFETY: set for this test only; restored above.
+    unsafe { std::env::set_var("SHIRABE_TEST_RETRY_SECS", "7") };
+    assert_eq!(retry_budget(), Duration::from_secs(7));
 }
 
 /// post, with the number of times it was told the browser was still starting
@@ -440,13 +534,11 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
         json!({ "expression": "(() => 6 * 7)()" }),
     )
     .await;
-    // One lazy rebuild is one boot. Told more than a few times over means the
-    // browser is not coming, and the retry must not sit that out.
-    assert!(
-        told <= 3,
-        "told {told} times that the browser is starting: {again}"
-    );
-    assert_eq!(again["ok"], json!(true), "{again}");
+    // How many times it was told to wait is a function of the engine's boot
+    // wait, not of whether the browser is coming (with SHIRABE_BOOT_WAIT_SECS=1
+    // a healthy engine is told four times), so it is reported, not bounded:
+    // the assertion that matters is the next one.
+    assert_eq!(again["ok"], json!(true), "told {told} times, then: {again}");
     assert_eq!(again["data"]["result"], json!(42), "{again}");
     let info = get(port, "/info").await;
     assert_eq!(info["data"]["browser_connected"], json!(true), "{info}");

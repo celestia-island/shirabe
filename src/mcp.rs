@@ -1010,6 +1010,8 @@ fn health_answer(
         // few milliseconds of each retry would flap, and the engine cannot be
         // used in that window either. The first boot is not this case: its
         // label is the backend, not "none".
+        // MUT:health-none-mid-retry -- look at "starting" before "none" and a
+        // failed engine reads healthy for the milliseconds of each retry.
         Some((label, _, _)) if label == "none" => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": "none", "connected": false }),
