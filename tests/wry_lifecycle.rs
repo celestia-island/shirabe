@@ -939,6 +939,15 @@ async fn a_failed_boot_is_named_by_every_later_call() {
         .await;
         assert_eq!(reply["ok"], json!(false), "{reply}");
         last = reply["error"].as_str().unwrap_or("").to_string();
+        // Every answer, not just the last: a reviewer sampled this at a zero
+        // budget and caught 1 answer in 500 say "No browser available" —
+        // the window between clearing the failure and the spawn task's first
+        // poll, where the count was still zero. MUT:spawn-count-outside --
+        // raise the count inside the task instead, and this fails.
+        assert!(
+            last.contains("bogus"),
+            "a call between the failure and the next spawn named nothing: {last}"
+        );
     }
     assert!(last.contains("bogus"), "{last}");
     let info = get(port, "/info").await;

@@ -2897,6 +2897,9 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
     // retried lazily by ensure_browser, which every tool already goes through.
     {
         let boot_state = state;
+        boot_state
+            .spawns_in_progress
+            .fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             // Hold the same lock ensure_browser takes: a request that lands
             // during the boot must wait for it, not start a second browser.
@@ -2934,7 +2937,10 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
             self.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
+    // The count is already up: the caller raised it before spawning, so the
+    // window between clearing a failure and the first poll of the task does
+    // not read as "no browser at all" (a reviewer saw 1 answer in 500 say
+    // exactly that at a zero boot budget). This guard only lowers it.
     let _in_flight = InFlight(&state.spawns_in_progress);
     let spawned = spawn_attempt(state, tab_override).await;
     state.set_engine_label(if spawned.is_some() {
@@ -3077,6 +3083,7 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                     // slot) and spawn a replacement under the lease.
                     state.browser.write().await.take();
                     *state.spawn_error.write().await = None;
+                    state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
                     let boot_state = state.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
@@ -3225,6 +3232,9 @@ async fn browser_restart_handler(
     let outcome = Arc::new(std::sync::Mutex::new(None::<bool>));
     let slot = Arc::clone(&outcome);
     let boot_state = state.clone();
+    boot_state
+        .spawns_in_progress
+        .fetch_add(1, Ordering::Relaxed);
     tokio::spawn(async move {
         let _guard = guard;
         let handle = spawn_with_guard(&boot_state, req.r#override).await;
