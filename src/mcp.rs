@@ -1144,7 +1144,10 @@ mod tests {
         );
         // ...and the handler hands over the face's age as it is, not a value.
         let source = include_str!("mcp.rs");
-        let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
+        let code = &source[..source
+            .rfind("\n#[cfg(test)]\nmod tests")
+            .map(|at| at + 1)
+            .expect("the test module")];
         assert_eq!(
             code.matches(
                 "health_response(state.probe.engine_state().await, state.since.elapsed())"

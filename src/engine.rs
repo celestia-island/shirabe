@@ -4192,7 +4192,10 @@ mod tests {
         // forced it to true there, and deleted the write altogether, with
         // every suite green and the false reason on the wire.
         let source = include_str!("engine.rs");
-        let code = source[..source.find("#[cfg(test)]").expect("a test module")]
+        let code = source[..source
+            .rfind("\n#[cfg(test)]\nmod tests")
+            .map(|at| at + 1)
+            .expect("the test module")]
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -4246,7 +4249,12 @@ mod tests {
         // and this fails.
         // Comments come off the raw source, before any whitespace is folded:
         // folding first left one line, and a line comment then ate the rest.
-        let flat = strip_comments(&source[..source.find("#[cfg(test)]").expect("a test module")]);
+        let flat = strip_comments(
+            &source[..source
+                .rfind("\n#[cfg(test)]\nmod tests")
+                .map(|at| at + 1)
+                .expect("the test module")],
+        );
         // A raise is `spawns_in_progress` followed, past any whitespace, by
         // `.fetch_add(1, Ordering::` in any ordering: a SeqCst raise is still a
         // raise (a mutation lane added one and the Relaxed-only needle stayed
@@ -4404,7 +4412,10 @@ mod tests {
         let source = include_str!("engine.rs");
         // Up to the test module: this test's own spelling of the call would
         // otherwise count.
-        let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
+        let code = &source[..source
+            .rfind("\n#[cfg(test)]\nmod tests")
+            .map(|at| at + 1)
+            .expect("the test module")];
         // Code only: a call that is commented out still spells the call, and a
         // count over raw text stayed green with both loops commented out. Both
         // comment forms: a reviewer closed the `//` hole and left the
