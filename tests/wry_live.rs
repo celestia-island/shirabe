@@ -189,7 +189,14 @@ async fn wry_build_does_not_freeze_the_runtime() {
         }),
     )
     .await
-    .expect("the build never came back")
+    .unwrap_or_else(|_| {
+        // Not expect(): the blocking thread is stuck, and the test runtime
+        // waits forever for it on drop — a panicking test hung the binary
+        // just the same (measured: five minutes, no output). Leave, loudly,
+        // with a failing status.
+        eprintln!("the build never came back inside the bound: a thread is stuck in it");
+        std::process::exit(101)
+    })
     .expect("the webview comes up");
     let elapsed = began.elapsed();
     heartbeat.abort();

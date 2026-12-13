@@ -30,19 +30,39 @@ async fn get(port: u16, path: &str) -> Value {
 /// host the boot outlasts the wait (measured: 15-125 s under a load of 50); a
 /// caller that can wait simply asks again. The tests about the first answer
 /// use post_once.
-async fn post(port: u16, path: &str, body: Value) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(300);
+/// How long the retrying post keeps asking a browser that is still starting.
+/// A boot is 13-31 s on this host and the engine's own wait is 20 s, so this
+/// allows one boot and a little more — not the five minutes it was, under
+/// which an engine that answered "still starting" forever was asked through
+/// ten boots before any assertion ran (a reviewer's measurement).
+fn retry_budget() -> Duration {
+    std::env::var("SHIRABE_TEST_RETRY_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(90))
+}
+
+/// post, with the number of times it was told the browser was still starting
+/// on the way: a test that expects to be served bounds that number.
+async fn post_counted(port: u16, path: &str, body: Value) -> (Value, usize) {
+    let deadline = Instant::now() + retry_budget();
+    let mut told = 0;
     loop {
         let reply = post_once(port, path, body.clone()).await;
-        let told = reply["error"]
-            .as_str()
-            .unwrap_or("")
-            .contains("still starting");
-        if !told || Instant::now() >= deadline {
-            return reply;
+        if !is_still_starting(&reply) {
+            return (reply, told);
         }
+        if Instant::now() >= deadline {
+            return (reply, told);
+        }
+        told += 1;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+async fn post(port: u16, path: &str, body: Value) -> Value {
+    post_counted(port, path, body).await.0
 }
 
 async fn post_once(port: u16, path: &str, body: Value) -> Value {
@@ -128,6 +148,51 @@ async fn teardown_webview() {
     })
     .expect("the process-wide driver");
     let _ = driver.command("Browser.close", json!({})).await;
+}
+
+/// Whether an answer is the engine's "still starting" — the only answer the
+/// retrying `post` waits out. Any other refusal is returned at once.
+fn is_still_starting(reply: &Value) -> bool {
+    reply["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("still starting")
+}
+
+/// MUT:retry-any-error -- make `post` wait out every error, and a real
+/// refusal is retried until its caller's deadline instead of failing the test
+/// that made it (a reviewer did exactly that and all eight tests stayed green).
+#[test]
+fn only_still_starting_is_retried() {
+    let told = json!({ "ok": false, "error": "the browser is still starting (waited 20 s); call again shortly" });
+    let refused = json!({ "ok": false, "error": "tab cap reached (1/1): close other browsers, or pass override" });
+    assert!(is_still_starting(&told));
+    assert!(!is_still_starting(&refused));
+    // ...and `post` asks this function, not the error field.
+    // Up to this test: its own source spells the call too.
+    let source = include_str!("wry_lifecycle.rs");
+    let code = &source[..source.find("/// MUT:retry-any-error").expect("this test")];
+    assert_eq!(code.matches("if !is_still_starting(&reply)").count(), 1);
+}
+
+/// Wait until the browser is connected, read from /engine: unlike wait_connected
+/// this sends the browser nothing, so the idle clock is left as the engine
+/// set it. The idle test needs that: through /info, the very poll that saw the
+/// browser come up also reset the clock it was about to check, and a mutation
+/// that deleted the engine's own reset survived.
+async fn wait_up(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let engine = get(port, "/engine").await;
+        if engine["data"]["connected"] == json!(true) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the browser never came up: {engine}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Wait until the browser is connected, as /info reports it.
@@ -322,7 +387,7 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     unsafe { std::env::set_var("SHIRABE_IDLE_TIMEOUT_SECS", "5") };
     let port = free_port();
     serve(port).await;
-    wait_connected(port).await;
+    wait_up(port).await;
     // The timeout is longer than the watchdog's two-second tick on purpose.
     // With one second, being recycled one to two seconds after coming up is
     // the correct behaviour, and this window could not tell a fixed engine
@@ -332,21 +397,24 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     // Just-up is not idle: the idle clock starts when the browser is ready,
     // not when the spawn began. Three mutations that removed that reset
     // survived the old test, which only looked at the browser after the fact.
+    //
+    // Polled through /engine, which reads state alone: /info asks the browser
+    // for its viewport, which counts as activity — polled through /info, this
+    // window kept resetting the very clock it checks (a mutation review
+    // deleted the reset and the test stayed green).
     let up_at = std::time::Instant::now();
     while up_at.elapsed() < Duration::from_secs(3) {
-        let info = get(port, "/info").await;
-        assert_eq!(
-            info["data"]["browser_connected"],
-            json!(true),
-            "a browser that has just come up is not idle: {info}"
-        );
-        // While it is up, /engine must not call it starting, and the slot
-        // it holds must be the one tab it is.
         let engine = get(port, "/engine").await;
+        assert_eq!(
+            engine["data"]["connected"],
+            json!(true),
+            "a browser that has just come up is not idle: {engine}"
+        );
         assert_eq!(engine["data"]["starting"], json!(false), "{engine}");
-        assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let info = get(port, "/info").await;
+    assert_eq!(info["data"]["tabs_used"], json!(1), "{info}");
 
     // Polled through /engine, which reads state alone. (/info asks the browser
     // for its viewport, which counts as activity: polled through /info, no
@@ -366,12 +434,18 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let again = post(
+    let (again, told) = post_counted(
         port,
         "/evaluate",
         json!({ "expression": "(() => 6 * 7)()" }),
     )
     .await;
+    // One lazy rebuild is one boot. Told more than a few times over means the
+    // browser is not coming, and the retry must not sit that out.
+    assert!(
+        told <= 3,
+        "told {told} times that the browser is starting: {again}"
+    );
     assert_eq!(again["ok"], json!(true), "{again}");
     assert_eq!(again["data"]["result"], json!(42), "{again}");
     let info = get(port, "/info").await;
@@ -462,13 +536,17 @@ async fn calls_during_boot_wait_for_one_browser() {
     // — as one was, all eight at 20.09 s — "served" is asserted here and
     // nowhere earlier; a refusal of another kind would still fail this.
     for _ in 0..5 {
-        let served = post(
+        let (served, told) = post_counted(
             port,
             "/evaluate",
             json!({ "expression": "(() => 6 * 7)()" }),
         )
         .await;
         assert_eq!(served["data"]["result"], json!(42), "{served}");
+        assert_eq!(
+            told, 0,
+            "the browser is up; nothing is still starting: {served}"
+        );
     }
 }
 
@@ -593,6 +671,13 @@ async fn a_successful_restart_puts_the_engine_label_back() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // A restart that fails inside the wait is reported with its reason — the
+    // handler's refusal arm, which no test had reached.
+    let refused = post_once(port, "/browser/restart", json!({})).await;
+    assert_eq!(refused["ok"], json!(false), "{refused}");
+    let reason = refused["error"].as_str().unwrap_or("");
+    assert!(!reason.contains("still starting"), "{refused}");
+    assert!(!reason.is_empty(), "{refused}");
     // The operator fixes the configuration; the next spawn must succeed,
     // and the label must say so.
     // SAFETY: as above.

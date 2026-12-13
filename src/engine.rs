@@ -3001,11 +3001,16 @@ async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<Bro
 /// waited for the whole boot used to die at the caller's timeout as a
 /// transport failure, with nothing said about the engine.
 fn boot_wait() -> Duration {
-    std::env::var("SHIRABE_BOOT_WAIT_SECS")
-        .ok()
+    boot_wait_from(std::env::var("SHIRABE_BOOT_WAIT_SECS").ok().as_deref())
+}
+
+/// The wait a request gets, from the variable's value: whole seconds, capped
+/// at 300 (a value near u64::MAX would overflow the instant arithmetic
+/// deadlines are built on, and panic the request task); anything unreadable is
+/// the default.
+fn boot_wait_from(value: Option<&str>) -> Duration {
+    value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        // Capped: a value near u64::MAX would overflow the instant arithmetic
-        // deadlines are built on, and panic the request task.
         .map(|secs| Duration::from_secs(secs.min(300)))
         .unwrap_or(Duration::from_secs(20))
 }
@@ -3020,7 +3025,9 @@ fn still_starting_message() -> String {
 
 /// The browser lock, or an error once [`boot_wait`] has passed.
 ///
-/// Every handler that takes the lock goes through here. Two that did not —
+/// Every handler that answers a request goes through here; the one other
+/// taker is the boot task at startup, which finds the lock free and holds it
+/// for as long as the boot takes. Two handlers that did not —
 /// close and restart — sat behind a boot until the caller's own timeout
 /// reported a transport failure (measured: 30 s, where the same calls take
 /// 22 ms once the browser is up).
@@ -3093,7 +3100,15 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
     if let Some(b) = connected_browser(state).await {
         return Some(b);
     }
-    *state.spawn_error.write().await = Some(still_starting_message());
+    // Say "still starting" only while something really is: a spawn in flight.
+    // Otherwise why the browser is missing is whatever the last failure said,
+    // and /info reports that. Overwriting it hid a real refusal behind a
+    // message about a start that was not happening (a reviewer probed it: the
+    // wait ran out behind a lock no spawn held, and /engine said starting
+    // false while /info said still starting).
+    if state.spawns_in_progress.load(Ordering::Relaxed) > 0 {
+        *state.spawn_error.write().await = Some(still_starting_message());
+    }
     None
 }
 
@@ -4133,6 +4148,25 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
+    /// request made with that value panics on the deadline arithmetic).
+    #[test]
+    fn the_boot_wait_is_capped_and_defaults_when_unreadable() {
+        use std::time::Duration;
+        assert_eq!(super::boot_wait_from(None), Duration::from_secs(20));
+        assert_eq!(
+            super::boot_wait_from(Some("not a number")),
+            Duration::from_secs(20)
+        );
+        assert_eq!(super::boot_wait_from(Some(" 0 ")), Duration::ZERO);
+        assert_eq!(super::boot_wait_from(Some("45")), Duration::from_secs(45));
+        assert_eq!(super::boot_wait_from(Some("999")), Duration::from_secs(300));
+        assert_eq!(
+            super::boot_wait_from(Some(&u64::MAX.to_string())),
+            Duration::from_secs(300)
+        );
+    }
+
     /// MUT:idle-during-boot -- drop the "connected" condition and a browser that
     /// is still starting is recycled the moment it comes up whenever the boot
     /// outlasts the timeout.
@@ -4176,7 +4210,16 @@ mod tests {
         // otherwise count.
         let code = &source[..source.find("#[cfg(test)]").expect("a test module")];
         // Code only: a call that is commented out still spells the call, and a
-        // count over raw text stayed green with both loops commented out.
+        // count over raw text stayed green with both loops commented out. Both
+        // comment forms: a reviewer closed the `//` hole and left the
+        // `/* */` one green.
+        let mut code = code.to_string();
+        while let Some(open) = code.find("/*") {
+            match code[open..].find("*/") {
+                Some(close) => code.replace_range(open..open + close + 2, ""),
+                None => code.truncate(open),
+            }
+        }
         let code: String = code
             .lines()
             .map(|line| line.split("//").next().unwrap_or(""))

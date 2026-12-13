@@ -1005,13 +1005,18 @@ fn health_answer(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": null, "connected": false }),
         ),
-        Some((label, _, true)) => (
-            StatusCode::OK,
-            json!({ "status": "starting", "engine": label, "connected": false }),
-        ),
+        // An engine whose last start failed stays unavailable while another
+        // attempt is under way: a health check that reads healthy for the
+        // few milliseconds of each retry would flap, and the engine cannot be
+        // used in that window either. The first boot is not this case: its
+        // label is the backend, not "none".
         Some((label, _, _)) if label == "none" => (
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": "none", "connected": false }),
+        ),
+        Some((label, _, true)) => (
+            StatusCode::OK,
+            json!({ "status": "starting", "engine": label, "connected": false }),
         ),
         Some((label, connected, _)) => (
             StatusCode::OK,
@@ -1127,6 +1132,14 @@ mod tests {
             super::health_answer(Some(("wry".into(), false, true)), Duration::ZERO);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], json!("starting"));
+
+        // ...but not an engine whose last start failed: mid-retry it stays
+        // unavailable, or a health check would read healthy for the few
+        // milliseconds of each attempt.
+        let (status, body) =
+            super::health_answer(Some(("none".into(), false, true)), Duration::ZERO);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("unavailable"));
 
         let (status, body) =
             super::health_answer(Some(("wry".into(), true, false)), Duration::ZERO);

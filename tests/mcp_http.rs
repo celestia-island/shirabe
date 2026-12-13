@@ -33,11 +33,51 @@ impl Server {
         extra_hosts: Option<&str>,
         env: &[(&str, &str)],
     ) -> (Self, u16) {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The port is found by binding and released just before the child binds
+        // it: in between, another server of this same file (its tests run in
+        // parallel) can take it. A child that dies of "address already in use"
+        // is started again on another port; anything else it dies of is a
+        // failure, reported at once with what it said (measured: about one
+        // whole-file run in ten lost a test to that clash, after ninety
+        // seconds of silence).
+        for _ in 0..6 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let (mut child, log) = Self::spawn_on(port, token, extra_hosts, env);
+            let settled = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < settled {
+                if let Some(status) = child.try_wait().expect("the server is ours to wait on") {
+                    let said = std::fs::read_to_string(&log).unwrap_or_default();
+                    assert!(
+                        said.contains("Address already in use"),
+                        "the mcp server on :{port} exited with {status}; it said: {}",
+                        said.trim()
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if child
+                .try_wait()
+                .expect("the server is ours to wait on")
+                .is_none()
+            {
+                return (Self(child, log), port);
+            }
+        }
+        panic!("six ports in a row were taken between the probe and the bind");
+    }
+
+    /// One server on the given port, its stderr in a file of its own.
+    fn spawn_on(
+        port: u16,
+        token: Option<&str>,
+        extra_hosts: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> (std::process::Child, std::path::PathBuf) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_shirabe"));
         cmd.args(["mcp", "--http", &format!("0.0.0.0:{port}")])
             .env("SHIRABE_SKIP_BROWSER_FETCH", "1")
@@ -60,8 +100,12 @@ impl Server {
         // The child takes a tab slot like any shirabe. With the machine-wide
         // lease file, a browser some other process has up can deny it ("tab cap
         // reached") and turn the display test into a coin toss.
+        // One file per server, not per test binary: the tests run in parallel,
+        // and seven servers counting themselves into one file hit the cap of
+        // three (measured: the fourth was refused "tab cap reached (3/3)", in
+        // about one whole-file run in ten).
         let lease = std::env::temp_dir().join(format!(
-            "shirabe-mcp-http-{}.lease.jsonl",
+            "shirabe-mcp-http-{}-{port}.lease.jsonl",
             std::process::id(),
         ));
         let _ = std::fs::remove_file(&lease);
@@ -80,7 +124,7 @@ impl Server {
             .stderr(Stdio::from(err))
             .spawn()
             .expect("spawn shirabe mcp --http");
-        (Self(child, log), port)
+        (child, log)
     }
 }
 
@@ -536,7 +580,8 @@ fn a_page_call_during_the_boot_is_answered_within_the_nodes_budget() {
         .as_str()
         .unwrap_or("")
         .contains("still starting");
-    // Seen once in ten whole-file runs and not since: neither answer, within
-    // the budget. Whatever it was, the next failure will show it.
-    assert!(served || told, "{answer}");
+    // Seen about once in ten whole-file runs: neither answer, within the
+    // budget. The server's own words come along, so the next one is legible.
+    let said = std::fs::read_to_string(&_server.1).unwrap_or_default();
+    assert!(served || told, "{answer}; the server said: {}", said.trim());
 }
