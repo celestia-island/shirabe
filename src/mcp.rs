@@ -1167,6 +1167,23 @@ mod tests {
             "{refused:?}"
         );
 
+        // The other arm: an error status. The debug API is not uniform — five
+        // refusals come with 400/503/504, three with 200 — and this arm takes
+        // the engine's reason from the body and names the status. No test
+        // reached it (a full-diff review grepped: one hit, the format!).
+        // MUT:answer-honours-status -- answer a non-2xx as though ok, or drop
+        // the engine's reason from the message, and this fails.
+        let raw = axum::http::Response::builder()
+            .status(503)
+            .body(br#"{"ok":false,"error":"the browser is still starting (waited 20 s)"}"#.to_vec())
+            .unwrap();
+        let refused = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .expect_err("an error status must be refused");
+        let shown = format!("{refused:?}");
+        assert!(shown.contains("503"), "{shown}");
+        assert!(shown.contains("still starting"), "{shown}");
+
         let raw = axum::http::Response::builder()
             .status(200)
             .body(br#"{"ok":true,"data":{"result":42}}"#.to_vec())
