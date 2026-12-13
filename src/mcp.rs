@@ -980,8 +980,6 @@ struct McpState {
 /// "starting" would otherwise be the answer forever.
 const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
 
-/// What /health says, decided from two facts so that it can be tested with
-/// no server at all: what the debug API reports (None while it does not
 /// What /health answers, given what the probe sees and how long the face has
 /// been up. The handler is this and nothing else, so the age is the face's
 /// and not a constant: with it forced to zero a face whose debug server never
@@ -999,7 +997,9 @@ async fn health_response(
     (status, axum::Json(body)).into_response()
 }
 
-/// answer) and how long the face has been up.
+/// What health_answer decides from, decided so it can be tested with no server
+/// at all: what the debug API reports (None while it does not answer) and how
+/// long the face has been up.
 ///
 /// tools/list answers with no browser at all, so a probe that stops there
 /// calls a dead engine healthy: measured, a container whose webview had

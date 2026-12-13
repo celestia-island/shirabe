@@ -4218,17 +4218,18 @@ mod tests {
         let ensure = &code[code
             .find("async fn ensure_browser(")
             .expect("ensure_browser")..];
-        let drop = ensure
-            .find("state.browser.write().await.take();")
-            .expect("the drop");
-        let clear = ensure[drop..]
-            .find("*state.spawn_error.write().await = None;")
-            .expect("the clear after the drop");
-        let spawn = ensure[drop + clear..]
-            .find("tokio::spawn(async move {")
-            .expect("the spawn after the clear");
-        assert!(drop < drop + clear && drop + clear < drop + clear + spawn);
-        // ...and the count is raised by the caller before the spawn, not by the
+        let at = |needle: &str| ensure.find(needle).unwrap_or(usize::MAX);
+        let drop = at("state.browser.write().await.take();");
+        let clear = at("*state.spawn_error.write().await = None;");
+        // The FIRST spawn after ensure_browser begins, not the first after the
+        // clear: a moved clear lands behind the same spawn, and a search that
+        // starts at the clear would still find it (a reviewer moved the clear
+        // past the spawn and every suite stayed green).
+        let spawn = at("tokio::spawn(async move {");
+        assert!(
+            drop < clear && clear < spawn,
+            "drop, then clear, then spawn: {drop} {clear} {spawn}"
+        ); // ...and the count is raised by the caller before the spawn, not by the
         // task: moving it back inside spawn_with_guard — the faithful revert of
         // the window a seams reviewer measured — left every suite green, because
         // that window is microseconds wide and only sampling could see it.
