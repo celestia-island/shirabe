@@ -4228,6 +4228,25 @@ mod tests {
             .find("tokio::spawn(async move {")
             .expect("the spawn after the clear");
         assert!(drop < drop + clear && drop + clear < drop + clear + spawn);
+        // ...and the count is raised by the caller before the spawn, not by the
+        // task: moving it back inside spawn_with_guard — the faithful revert of
+        // the window a seams reviewer measured — left every suite green, because
+        // that window is microseconds wide and only sampling could see it.
+        // MUT:count-raised-by-caller -- put the fetch_add back inside
+        // spawn_with_guard and this fails.
+        assert_eq!(
+            code.matches("fetch_add(1, Ordering::Relaxed)").count(), // three spawn sites
+            3,
+            "one raise per spawn site"
+        );
+        let guard_at = code.find("async fn spawn_with_guard(").expect("the spawn");
+        let label_at = code[guard_at..]
+            .find("set_engine_label(")
+            .expect("the label");
+        assert!(
+            !code[guard_at..guard_at + label_at].contains("fetch_add"),
+            "the task raises the count instead of the caller"
+        );
     }
 
     /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
