@@ -942,8 +942,13 @@ async fn a_failed_boot_is_named_by_every_later_call() {
         // Every answer, not just the last: a reviewer sampled this at a zero
         // budget and caught 1 answer in 500 say "No browser available" —
         // the window between clearing the failure and the spawn task's first
-        // poll, where the count was still zero. MUT:spawn-count-outside --
-        // raise the count inside the task instead, and this fails.
+        // poll, where the count was still zero. This assertion is what that
+        // window looked like from the wire; it cannot see a raise moved back
+        // inside the task, because the ten calls are seconds apart and the
+        // window is microseconds (a reviewer moved it and this stayed green).
+        // The placement is pinned by the source-order test in engine.rs
+        // (MUT:count-raised-by-caller); MUT:spawn-count-outside is this
+        // assertion, which pins the answer and not the line.
         assert!(
             last.contains("bogus"),
             "a call between the failure and the next spawn named nothing: {last}"

@@ -4180,15 +4180,12 @@ mod tests {
     /// an unconditional "still starting", and the last two assertions fail.
     #[test]
     fn the_wait_running_out_says_still_starting_only_while_a_spawn_is_in_flight() {
-        let told = super::exhausted_wait_reason(None, true);
-        assert!(told.contains("still starting"), "{told}");
+        // The decision itself: still starting only while a spawn is in flight;
+        // an older failure stands otherwise, and with neither the plain fact.
+        let last = super::exhausted_wait_reason(None, false);
+        assert!(last.contains("No browser available"), "{last}");
         let stands = super::exhausted_wait_reason(Some("tab cap reached (1/1)"), false);
         assert_eq!(stands, "tab cap reached (1/1)");
-        assert_eq!(
-            super::exhausted_wait_reason(None, false),
-            "No browser available"
-        );
-        // In flight, the start is the truth even over an older failure.
         let starting = super::exhausted_wait_reason(Some("tab cap reached (1/1)"), true);
         assert!(starting.contains("still starting"), "{starting}");
         // ...and the call site passes the flag as it is read. A reviewer
@@ -4226,28 +4223,93 @@ mod tests {
         // starts at the clear would still find it (a reviewer moved the clear
         // past the spawn and every suite stayed green).
         let spawn = at("tokio::spawn(async move {");
+        // Not vacuous: the spawn must exist at all (a re-spelled spawn with a
+        // moved clear would otherwise compare against usize::MAX and pass).
+        assert!(
+            spawn != usize::MAX,
+            "ensure_browser no longer starts its replacement with tokio::spawn"
+        );
         assert!(
             drop < clear && clear < spawn,
             "drop, then clear, then spawn: {drop} {clear} {spawn}"
-        ); // ...and the count is raised by the caller before the spawn, not by the
-        // task: moving it back inside spawn_with_guard — the faithful revert of
-        // the window a seams reviewer measured — left every suite green, because
-        // that window is microseconds wide and only sampling could see it.
-        // MUT:count-raised-by-caller -- put the fetch_add back inside
-        // spawn_with_guard and this fails.
-        assert_eq!(
-            code.matches("fetch_add(1, Ordering::Relaxed)").count(), // three spawn sites
-            3,
-            "one raise per spawn site"
         );
-        let guard_at = code.find("async fn spawn_with_guard(").expect("the spawn");
-        let label_at = code[guard_at..]
+        // ...and the count is raised by the caller immediately before each
+        // spawn, not inside the task: moving it into the spawned closure —
+        // the faithful revert of the window a seams reviewer measured — left
+        // every suite green, because that window is microseconds wide and only
+        // sampling could see it. A count of raises alone was not enough either
+        // (one raise moved into a closure still counted), nor was a search
+        // from the clear forward (a raise parked in spawn_attempt was still
+        // "before" its spawn), nor was raw text (a commented-out raise still
+        // spells the call). MUT:count-raised-by-caller -- move any raise
+        // inside its closure, park it elsewhere, comment it out, or drop one,
+        // and this fails.
+        // Comments come off the raw source, before any whitespace is folded:
+        // folding first left one line, and a line comment then ate the rest.
+        let flat = strip_comments(&source[..source.find("#[cfg(test)]").expect("a test module")]);
+        let raise = "fetch_add(1, Ordering::Relaxed);";
+        let spawn_text = "tokio::spawn(async move {";
+        let mut raises = 0;
+        let mut cursor = 0;
+        while let Some(found) = flat[cursor..].find("spawn_with_guard(&") {
+            let call_at = cursor + found;
+            let spawn_at = flat[..call_at]
+                .rfind(spawn_text)
+                .expect("every spawn_with_guard runs in a task");
+            assert!(
+                !flat[spawn_at..call_at].contains("spawn_with_guard("),
+                "the call at {call_at} is not directly inside its spawn"
+            );
+            // The raise is the last one before the spawn, and nothing that
+            // opens a block sits between them: a raise moved into a closure is
+            // behind the spawn's own brace, and one parked in another function
+            // is behind that function's. Plain bindings in between are fine.
+            let before = &flat[..spawn_at];
+            let raise_at = before.rfind(raise).unwrap_or(usize::MAX);
+            let between = &before[raise_at.saturating_add(raise.len())..];
+            assert!(
+                raise_at < spawn_at && !between.contains('{'),
+                "the spawn at {spawn_at} is not preceded by a raise in its own block; between: {between:?}"
+            );
+            raises += 1;
+            cursor = call_at + 1;
+        }
+        assert_eq!(raises, 3, "one raise per spawn site");
+        // ...and no raise anywhere else: a fourth one, after a spawn, leaves
+        // the count above zero for good and /engine says starting for ever.
+        assert_eq!(
+            flat.matches(raise).count(),
+            3,
+            "a raise outside the three spawn sites"
+        );
+        let guard_at = flat.find("async fn spawn_with_guard(").expect("the spawn");
+        let label_at = flat[guard_at..]
             .find("set_engine_label(")
             .expect("the label");
         assert!(
-            !code[guard_at..guard_at + label_at].contains("fetch_add"),
+            !flat[guard_at..guard_at + label_at].contains("fetch_add"),
             "the task raises the count instead of the caller"
         );
+    }
+
+    /// Code with both comment forms removed and runs of whitespace collapsed —
+    /// what the order pins read, so that a line commented out does not spell
+    /// the call it used to.
+    fn strip_comments(code: &str) -> String {
+        let mut code = code.to_string();
+        while let Some(open) = code.find("/*") {
+            match code[open..].find("*/") {
+                Some(close) => code.replace_range(open..open + close + 2, ""),
+                None => code.truncate(open),
+            }
+        }
+        code.lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// MUT:boot-wait-cap -- drop the cap and the last assertion fails (and a
