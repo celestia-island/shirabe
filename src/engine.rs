@@ -4247,7 +4247,26 @@ mod tests {
         // Comments come off the raw source, before any whitespace is folded:
         // folding first left one line, and a line comment then ate the rest.
         let flat = strip_comments(&source[..source.find("#[cfg(test)]").expect("a test module")]);
-        let raise = "fetch_add(1, Ordering::Relaxed);";
+        // A raise is `spawns_in_progress` followed, past any whitespace, by
+        // `.fetch_add(1, Ordering::` in any ordering: a SeqCst raise is still a
+        // raise (a mutation lane added one and the Relaxed-only needle stayed
+        // green, leaving the count above zero for good), and the id counter's
+        // own `fetch_add(1, Ordering::SeqCst)` is not one.
+        let receiver = "spawns_in_progress";
+        let call = ".fetch_add(1, Ordering::";
+        let raises_at = |text: &str| -> Vec<usize> {
+            let mut found = Vec::new();
+            let mut from = 0;
+            while let Some(at) = text[from..].find(receiver) {
+                let at = from + at;
+                let after = &text[at + receiver.len()..];
+                if after.trim_start().starts_with(call) {
+                    found.push(at);
+                }
+                from = at + receiver.len();
+            }
+            found
+        };
         let spawn_text = "tokio::spawn(async move {";
         let mut raises = 0;
         let mut cursor = 0;
@@ -4265,8 +4284,16 @@ mod tests {
             // behind the spawn's own brace, and one parked in another function
             // is behind that function's. Plain bindings in between are fine.
             let before = &flat[..spawn_at];
-            let raise_at = before.rfind(raise).unwrap_or(usize::MAX);
-            let between = &before[raise_at.saturating_add(raise.len())..];
+            let raise_at = raises_at(before).last().copied().unwrap_or(usize::MAX);
+            // After the increment call, up to the spawn: a SeqCst raise is
+            // still a raise (a mutation lane added one and the Relaxed-only
+            // needle stayed green, leaving the count above zero for good).
+            let tail = &before[raise_at.saturating_add(receiver.len())..];
+            let after_call = match tail.find(");") {
+                Some(end) => &tail[end + 1..],
+                None => tail,
+            };
+            let between = after_call;
             assert!(
                 raise_at < spawn_at && !between.contains('{'),
                 "the spawn at {spawn_at} is not preceded by a raise in its own block; between: {between:?}"
@@ -4275,13 +4302,18 @@ mod tests {
             cursor = call_at + 1;
         }
         assert_eq!(raises, 3, "one raise per spawn site");
-        // ...and no raise anywhere else: a fourth one, after a spawn, leaves
-        // the count above zero for good and /engine says starting for ever.
+        // ...and no raise anywhere else, whatever its ordering: a fourth one
+        // leaves the count above zero for good and /engine says starting for
+        // ever. MUT:count-raised-by-caller -- add one, in either ordering, and
+        // this fails.
         assert_eq!(
-            flat.matches(raise).count(),
+            raises_at(&flat).len(),
             3,
             "a raise outside the three spawn sites"
         );
+        // ...and no raise anywhere else: a fourth one, after a spawn, leaves
+        // the count above zero for good and /engine says starting for ever.
+
         let guard_at = flat.find("async fn spawn_with_guard(").expect("the spawn");
         let label_at = flat[guard_at..]
             .find("set_engine_label(")
