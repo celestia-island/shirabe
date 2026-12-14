@@ -583,9 +583,11 @@ fn wrap_script(seq: u64, script: &str) -> String {
     out.push_str("    }\n");
     // A value that is not JSON-serializable — a function, a symbol, a BigInt,
     // a cycle — is dropped by the webkit message channel without an error, so
-    // the caller waits out the whole timeout. CDP maps a function-valued
-    // expression to `{result: null}`; this does the same, and any other value
-    // it cannot serialize becomes null too rather than a silent hang.
+    // the caller waits out the whole timeout. What CDP answers for a
+    // function-valued expression is a remote object (`{type: "function",
+    // value: {}}`), no use to a caller that asked for a value; the answer here
+    // is null for it, and for any other value it cannot serialize, rather than
+    // a silent hang.
     out.push_str("    let __out = __value;\n");
     out.push_str("    if (__out === undefined || typeof __out === 'function' || typeof __out === 'symbol') { __out = null; }\n");
     out.push_str("    else { try { __out = JSON.parse(JSON.stringify(__out)); } catch (e) { __out = null; } }\n");
@@ -597,6 +599,18 @@ fn wrap_script(seq: u64, script: &str) -> String {
     out.push_str("  }\n");
     out.push_str("})();");
     out
+}
+
+/// Whether a page-load event answers the pending navigation waiter.
+///
+/// A waiter is answered for the URL it asked for, or for a different,
+/// non-blank page (a redirect). The blank page every webview starts on
+/// answers nobody: its finished event once satisfied the next navigation's
+/// waiter, and /navigate reported ok with the previous, empty title while
+/// the page was still loading (one run in four). MUT:load-waiter -- answer
+/// the waiter for any event, or for the blank page, and the test below fails.
+fn load_waiter_answered(target: &str, url: &str) -> bool {
+    target == url || url != "about:blank"
 }
 
 /// The `type` tag CDP attaches to a `Runtime.evaluate` result.
@@ -646,11 +660,10 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
                     // (empty) title while the page was still loading. A
                     // waiter is taken only for the URL it asked for, or for a
                     // different, non-blank page (a redirect).
-                    let accept = match guard.as_ref() {
-                        Some((target, _)) => *target == url || url != "about:blank",
-                        None => false,
-                    };
-                    if accept { guard.take() } else { None }
+                    match guard.as_ref() {
+                        Some((target, _)) if load_waiter_answered(target, &url) => guard.take(),
+                        _ => None,
+                    }
                 });
                 if let Some((_, tx)) = waiter {
                     let _ = tx.send(url);
@@ -717,10 +730,30 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{REPLY_CHANNEL, wrap_script};
+    use super::{REPLY_CHANNEL, load_waiter_answered, wrap_script};
 
     // MUT:reply-channel-name -- rename the channel in the wrapper without
     // renaming the registration and this test goes red.
+    #[test]
+    fn a_load_waiter_is_answered_only_for_its_own_page() {
+        let target = "https://example.test/form";
+        assert!(
+            load_waiter_answered(target, target),
+            "the page it asked for"
+        );
+        assert!(
+            load_waiter_answered(target, "https://example.test/moved"),
+            "a redirect to another page"
+        );
+        assert!(
+            !load_waiter_answered(target, "about:blank"),
+            "the blank page the webview started on answers nobody"
+        );
+        // A navigation to the blank page is answered by the blank page: an
+        // explicit target is the target, whatever it is.
+        assert!(load_waiter_answered("about:blank", "about:blank"));
+    }
+
     #[test]
     fn wrapper_posts_through_the_registered_channel() {
         let wrapped = wrap_script(7, "return 1;");

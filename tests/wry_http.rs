@@ -158,12 +158,11 @@ async fn debug_api_drives_a_real_webview() {
     )
     .await;
     assert_eq!(eval["data"]["result"], json!("42"), "{eval}");
-
     // A value that is a function is not JSON-serializable: the webkit channel
     // dropped it without an error and the caller waited out the full eval
-    // timeout. CDP maps that expression to {result: null}; wry must too, and
-    // promptly. MUT:eval-function -- post the raw value again and this
-    // hangs out its timeout.
+    // timeout. A function is no value a caller can use, so the answer is null
+    // (CDP answers a remote object for it) — and promptly. MUT:eval-function --
+    // post the raw value again and this hangs out its timeout.
     let fun = post("/evaluate", json!({ "expression": "() => 2 + 2" })).await;
     assert_eq!(fun["ok"], json!(true), "{fun}");
     assert_eq!(fun["data"]["result"], json!(null), "{fun}");
