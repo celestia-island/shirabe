@@ -1438,24 +1438,27 @@ pub(super) async fn spawn_browser(
 }
 
 /// The label `/info` reports for the backend this process drives.
-fn active_backend_label() -> String {
-    let selected = crate::backend::Backend::from_env();
-    // The label says what this build was asked to drive, feature or no
-    // feature: a process that asked for wry on a build without the feature
-    // cannot come up at all, and reading it as "chromium" here let /console
-    // fall through to an empty list for it — the shape the refusal exists to
-    // remove, one build flag away (a reviewer built --features mcp alone).
-    if matches!(selected, crate::backend::Backend::Wry) {
-        return "wry".to_string();
-    }
+/// The label a selected backend reports: what this build was asked to drive,
+/// feature or no feature. A process that asked for wry on a build without the
+/// feature cannot come up at all, and reading it as "chromium" here let
+/// /console fall through to an empty list for it — the shape the refusal
+/// exists to remove, one build flag away (a reviewer built --features mcp
+/// alone). MUT:backend-label -- map Wry elsewhere, or Auto to something that
+/// is not "chromium", and the label test fails.
+fn backend_label_for(selected: crate::backend::Backend) -> &'static str {
     match selected {
-        crate::backend::Backend::Chrome => "chrome".to_string(),
-        crate::backend::Backend::Chromium => "chromium".to_string(),
-        crate::backend::Backend::Edge => "edge".to_string(),
-        crate::backend::Backend::Firefox => "firefox".to_string(),
-        crate::backend::Backend::Servo => "servo".to_string(),
-        _ => "chromium".to_string(),
+        crate::backend::Backend::Wry => "wry",
+        crate::backend::Backend::Chrome => "chrome",
+        crate::backend::Backend::Chromium => "chromium",
+        crate::backend::Backend::Edge => "edge",
+        crate::backend::Backend::Firefox => "firefox",
+        crate::backend::Backend::Servo => "servo",
+        _ => "chromium",
     }
+}
+
+fn active_backend_label() -> String {
+    backend_label_for(crate::backend::Backend::from_env()).to_string()
 }
 
 /// Whether a watchdog recycles the browser now. Only a browser that is up can
@@ -4180,11 +4183,27 @@ async fn await_op<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserCommand, OwnerKind, ProfileSpec, parse_profile_dir, png_dimensions_from_base64,
-        profile_dir_for, profile_dir_from_env, resolve_url, valid_owner_id, watchdog_tick,
+        BrowserCommand, OwnerKind, ProfileSpec, backend_label_for, parse_profile_dir,
+        png_dimensions_from_base64, profile_dir_for, profile_dir_from_env, resolve_url,
+        valid_owner_id, watchdog_tick,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// The label every backend reports. `Auto` is how a default build ships,
+    /// so its "chromium" is load-bearing for `/info`; the wry arm is the one
+    /// /console asks, and an untested arm let a wry request read as chromium.
+    #[test]
+    fn each_backend_reports_its_own_label() {
+        use crate::backend::Backend;
+        assert_eq!(backend_label_for(Backend::Wry), "wry");
+        assert_eq!(backend_label_for(Backend::Chrome), "chrome");
+        assert_eq!(backend_label_for(Backend::Chromium), "chromium");
+        assert_eq!(backend_label_for(Backend::Edge), "edge");
+        assert_eq!(backend_label_for(Backend::Firefox), "firefox");
+        assert_eq!(backend_label_for(Backend::Servo), "servo");
+        assert_eq!(backend_label_for(Backend::Auto), "chromium");
+    }
 
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
     /// an unconditional "still starting", and the last two assertions fail.

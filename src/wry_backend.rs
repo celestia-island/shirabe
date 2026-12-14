@@ -116,8 +116,9 @@ thread_local! {
 struct Shared {
     /// In-flight evaluations: sequence number -> reply channel.
     evals: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    /// A pending navigation's load waiter.
-    load: Mutex<Option<oneshot::Sender<String>>>,
+    /// A pending navigation's load waiter: the URL that was asked for and
+    /// the channel to answer on.
+    load: Mutex<Option<(String, oneshot::Sender<String>)>>,
 }
 
 /// Messages the GTK loop receives.
@@ -389,7 +390,7 @@ impl WryDriver {
     async fn navigate(&self, url: &str) -> Result<String, String> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut slot) = self.shared.load.lock() {
-            *slot = Some(tx);
+            *slot = Some((url.to_string(), tx));
         }
         let instance = self.instance.clone();
         let target = url.to_string();
@@ -580,7 +581,15 @@ fn wrap_script(seq: u64, script: &str) -> String {
     out.push_str("      if (__e instanceof SyntaxError) { __value = await (new __AsyncFunction(__src))(); }\n");
     out.push_str("      else { throw __e; }\n");
     out.push_str("    }\n");
-    out.push_str("    __reply({ ok: true, value: __value === undefined ? null : __value });\n");
+    // A value that is not JSON-serializable — a function, a symbol, a BigInt,
+    // a cycle — is dropped by the webkit message channel without an error, so
+    // the caller waits out the whole timeout. CDP maps a function-valued
+    // expression to `{result: null}`; this does the same, and any other value
+    // it cannot serialize becomes null too rather than a silent hang.
+    out.push_str("    let __out = __value;\n");
+    out.push_str("    if (__out === undefined || typeof __out === 'function' || typeof __out === 'symbol') { __out = null; }\n");
+    out.push_str("    else { try { __out = JSON.parse(JSON.stringify(__out)); } catch (e) { __out = null; } }\n");
+    out.push_str("    __reply({ ok: true, value: __out });\n");
     out.push_str("  } catch (e) {\n");
     out.push_str("    __reply({ id: ");
     out.push_str(&seq.to_string());
@@ -628,9 +637,22 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
         .with_url(options.url.as_deref().unwrap_or("about:blank"))
         .with_on_page_load_handler(|event, url| {
             if matches!(event, wry::PageLoadEvent::Finished) {
-                let waiter = SHARED
-                    .with_borrow(|shared| shared.load.lock().ok().and_then(|mut slot| slot.take()));
-                if let Some(tx) = waiter {
+                let waiter = SHARED.with_borrow(|shared| {
+                    let mut guard = shared.load.lock().ok()?;
+                    // A page-load event finishes *something*, not necessarily
+                    // what was asked for: the webview starts at about:blank,
+                    // and its finished event satisfied the next navigation's
+                    // waiter — /navigate then answered ok with the previous
+                    // (empty) title while the page was still loading. A
+                    // waiter is taken only for the URL it asked for, or for a
+                    // different, non-blank page (a redirect).
+                    let accept = match guard.as_ref() {
+                        Some((target, _)) => *target == url || url != "about:blank",
+                        None => false,
+                    };
+                    if accept { guard.take() } else { None }
+                });
+                if let Some((_, tx)) = waiter {
                     let _ = tx.send(url);
                 }
             }

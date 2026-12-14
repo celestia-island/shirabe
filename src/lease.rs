@@ -262,8 +262,10 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let mut partial = 0;
                 let mut empty = 0;
+                let mut reads = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    reads += 1;
                     if text.is_empty() {
                         empty += 1;
                         continue;
@@ -274,7 +276,7 @@ mod tests {
                         }
                     }
                 }
-                (partial, empty)
+                (partial, empty, reads)
             }));
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -290,12 +292,20 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut partial = 0;
         let mut empty = 0;
+        let mut reads = 0u64;
         for h in handles {
-            let (p, e) = h.join().unwrap();
+            let (p, e, r) = h.join().unwrap();
             partial += p;
             empty += e;
+            reads += r;
         }
         let _ = std::fs::remove_dir_all(&dir);
+        // The test is only worth anything if it read while the writer wrote:
+        // with the readers set to none it stayed green, having seen nothing.
+        assert!(
+            reads > 1_000,
+            "the readers saw too little of the writer to say anything: {reads} reads"
+        );
         assert_eq!(partial, 0, "a reader saw a half-written entry");
         assert_eq!(empty, 0, "a reader saw an empty lease for a live entry");
     }
