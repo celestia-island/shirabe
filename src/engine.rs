@@ -4227,12 +4227,28 @@ mod tests {
         // spellings were green under a shadow (the behavioural pin caught
         // both). MUT:in-flight-shadow -- add any second binding, in any of
         // these forms, and this fails.
+        // The pattern is what precedes the first `=`, with comments gone (a
+        // reviewer put an `=` inside a comment before the name and the census
+        // read the pattern as ending there), and the name must stand alone as
+        // an identifier (another bound `in_flight_copy`, which is a use, and
+        // the census counted it as a binding).
+        // ensure_browser's body is already on one line, so a whole-body comment
+        // strip would take everything after the first `//` with it; the strip
+        // is done on the `let` statement alone, and only its pattern — the
+        // text before the first `=` outside a comment — is read.
         let mut bindings = 0;
         let mut rest = ensure_body;
         while let Some(at) = rest.find("let ") {
             let tail = &rest[at + 4..];
-            let end = tail.find('=').unwrap_or(tail.len());
-            if tail[..end].contains("in_flight") {
+            let end = tail.find(';').unwrap_or(tail.len());
+            let statement = strip_comments(&tail[..end]);
+            let pattern = statement.split('=').next().unwrap_or("");
+            let names: Vec<&str> = pattern
+                .split(['(', ')', ':', ',', ' '])
+                .map(str::trim)
+                .filter(|w| !w.is_empty() && *w != "mut")
+                .collect();
+            if names.contains(&"in_flight") {
                 bindings += 1;
             }
             rest = &tail[end.min(tail.len())..];
