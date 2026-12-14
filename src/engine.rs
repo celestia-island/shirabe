@@ -4255,11 +4255,13 @@ mod tests {
                 .map(|at| at + 1)
                 .expect("the test module")],
         );
-        // A raise is `spawns_in_progress` followed, past any whitespace, by
-        // `.fetch_add(1, Ordering::` in any ordering: a SeqCst raise is still a
-        // raise (a mutation lane added one and the Relaxed-only needle stayed
-        // green, leaving the count above zero for good), and the id counter's
-        // own `fetch_add(1, Ordering::SeqCst)` is not one.
+        // A raise is `spawns_in_progress` followed, past any whitespace, by the
+        // call head `.fetch_add(1,` — whatever the ordering is called, short path
+        // or `std::sync::atomic::Ordering::…` (two mutation lanes added a fourth
+        // raise, once as SeqCst and once spelled the long way, and needles that
+        // demanded `Ordering::` right after the argument let both through,
+        // leaving the count above zero for good). The id counter's own raise is
+        // on another receiver and is not one.
         let receiver = "spawns_in_progress";
         // The ordering's spelling is not the raise's identity: `Ordering::Relaxed`
         // and `std::sync::atomic::Ordering::Relaxed` (the tree has both) are the
@@ -4323,8 +4325,6 @@ mod tests {
             3,
             "a raise outside the three spawn sites"
         );
-        // ...and no raise anywhere else: a fourth one, after a spawn, leaves
-        // the count above zero for good and /engine says starting for ever.
 
         let guard_at = flat.find("async fn spawn_with_guard(").expect("the spawn");
         let label_at = flat[guard_at..]
