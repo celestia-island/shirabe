@@ -4221,9 +4221,24 @@ mod tests {
         let ensure_body = &code[ensure_start + "async fn ".len()..];
         let ensure_body =
             &ensure_body[..ensure_body.find("async fn ").unwrap_or(ensure_body.len())];
+        // Every form a binding of that name can take: `let in_flight = …`,
+        // `let in_flight: bool = …`, `let mut in_flight = …`, and the
+        // destructuring one `let (in_flight,) = (true,);`. Two narrower
+        // spellings were green under a shadow (the behavioural pin caught
+        // both). MUT:in-flight-shadow -- add any second binding, in any of
+        // these forms, and this fails.
+        let mut bindings = 0;
+        let mut rest = ensure_body;
+        while let Some(at) = rest.find("let ") {
+            let tail = &rest[at + 4..];
+            let end = tail.find('=').unwrap_or(tail.len());
+            if tail[..end].contains("in_flight") {
+                bindings += 1;
+            }
+            rest = &tail[end.min(tail.len())..];
+        }
         assert_eq!(
-            ensure_body.matches("let in_flight =").count(),
-            1,
+            bindings, 1,
             "in_flight is bound more than once in ensure_browser"
         );
         // ...and a replacement spawn starts with no failure on record: the
