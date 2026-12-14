@@ -4261,7 +4261,11 @@ mod tests {
         // green, leaving the count above zero for good), and the id counter's
         // own `fetch_add(1, Ordering::SeqCst)` is not one.
         let receiver = "spawns_in_progress";
-        let call = ".fetch_add(1, Ordering::";
+        // The ordering's spelling is not the raise's identity: `Ordering::Relaxed`
+        // and `std::sync::atomic::Ordering::Relaxed` (the tree has both) are the
+        // same call, and a needle that demanded the short path let a fourth raise
+        // spelled the long way through.
+        let call = ".fetch_add(1,";
         let raises_at = |text: &str| -> Vec<usize> {
             let mut found = Vec::new();
             let mut from = 0;
