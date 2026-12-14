@@ -3089,8 +3089,12 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                     // Dead or missing: drop the stale handle (releases its tab
                     // slot) and spawn a replacement under the lease.
                     state.browser.write().await.take();
-                    *state.spawn_error.write().await = None;
+                    // The count is up before the record is cleared: a call
+                    // that lands between the clear and the raise used to
+                    // answer "No browser available" (one of 1500 at a
+                    // refused profile; widened, 492 of 500).
                     state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
+                    *state.spawn_error.write().await = None;
                     let boot_state = state.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
@@ -4298,6 +4302,7 @@ mod tests {
             .expect("ensure_browser")..];
         let at = |needle: &str| ensure.find(needle).unwrap_or(usize::MAX);
         let drop = at("state.browser.write().await.take();");
+        let raise = at("state.spawns_in_progress.fetch_add(1,");
         let clear = at("*state.spawn_error.write().await = None;");
         // The FIRST spawn after ensure_browser begins, not the first after the
         // clear: a moved clear lands behind the same spawn, and a search that
@@ -4310,9 +4315,14 @@ mod tests {
             spawn != usize::MAX,
             "ensure_browser no longer starts its replacement with tokio::spawn"
         );
+        // Raise before the clear: a call that lands between them must not
+        // read an empty failure record and answer "No browser available".
+        // Measured 1 of 1500 at a refused profile; widening the window made
+        // 492 of 500. MUT:raise-before-clear -- swap those two lines back
+        // and this fails.
         assert!(
-            drop < clear && clear < spawn,
-            "drop, then clear, then spawn: {drop} {clear} {spawn}"
+            drop < raise && raise < clear && clear < spawn,
+            "drop, then raise, then clear, then spawn: {drop} {raise} {clear} {spawn}"
         );
         // ...and the count is raised by the caller immediately before each
         // spawn, not inside the task: moving it into the spawned closure —
