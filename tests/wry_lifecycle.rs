@@ -582,14 +582,32 @@ async fn calls_during_boot_wait_for_one_browser() {
     // block the runtime thread the watchdog was spawned from, so the entry
     // went stale and a second process could take the slot). /info sends
     // nothing to a browser that is not connected, so polling it is safe here.
+    // The probe starts unordered against the calls, so its first sample can
+    // land before the lease is taken and read 0 for a browser that then
+    // holds its slot for the whole boot (measured: 0 drops in 452 samples,
+    // and the test red once in three on a correct engine). It waits for the
+    // slot to be taken first, then no later sample may show it free.
     let probe = tokio::spawn(async move {
         let mut lowest = usize::MAX;
+        let mut taken = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
             let info = get(port, "/info").await;
             if info["data"]["browser_connected"] == json!(true) {
                 break lowest;
             }
             if let Some(used) = info["data"]["tabs_used"].as_u64() {
+                if !taken {
+                    if used == 0 {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the booting browser never took its tab slot"
+                        );
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    taken = true;
+                }
                 lowest = lowest.min(used as usize);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -949,12 +967,26 @@ async fn a_failed_boot_is_named_by_every_later_call() {
         // The placement is pinned by the source-order test in engine.rs
         // (MUT:count-raised-by-caller); MUT:spawn-count-outside is this
         // assertion, which pins the answer and not the line.
+        //
+        // "Still starting" is an honest answer here too, and demanding the
+        // profile error every time redded a correct engine about once in a
+        // hundred calls (11 of 500 at a zero budget): the next spawn is
+        // already under way and the call is told so within its wait. What
+        // must never be answered is "No browser available", the shape that
+        // stands for a browser nobody can start.
         assert!(
-            last.contains("bogus"),
-            "a call between the failure and the next spawn named nothing: {last}"
+            !last.contains("No browser available"),
+            "a failed boot was reported as no browser available: {last}"
+        );
+        assert!(
+            last.contains("bogus") || last.contains("still starting"),
+            "a call between the failure and the next spawn named neither: {last}"
         );
     }
-    assert!(last.contains("bogus"), "{last}");
+    assert!(
+        last.contains("bogus") || last.contains("still starting"),
+        "{last}"
+    );
     let info = get(port, "/info").await;
     let named = info["data"]["browser_error"].as_str().unwrap_or("");
     assert!(named.contains("bogus"), "{info}");
