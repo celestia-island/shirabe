@@ -593,15 +593,29 @@ async fn calls_during_boot_wait_for_one_browser() {
     let probe = tokio::spawn(async move {
         let mut lowest = usize::MAX;
         let mut taken = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // How many samples were taken while the boot ran and the slot was
+        // not yet seen held. Zero until the first read after the boot starts.
+        let mut samples = 0usize;
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_secs(60);
         loop {
             let info = get(port, "/info").await;
             if info["data"]["browser_connected"] == json!(true) {
-                // Connected before the slot was ever seen taken: the boot
-                // finished between two samples. Nothing was observed, and
-                // the answer says so (the caller skips) rather than
-                // asserting a minimum it never measured.  comment-gate-ok: about this probe's own sampling, not the engine
-                break if taken { lowest } else { usize::MAX };
+                // Connected before the slot was ever seen taken. Two things
+                // look like this: a boot that finished between two samples
+                // (nothing was observed, the caller skips) and a boot that
+                // was sampled while it ran and never showed the slot held
+                // (the lease was taken only once the browser was up — a
+                // regression this test exists to catch). Samples tell them
+                // apart: one read can land before the lease is taken, three
+                // cannot all be that.  comment-gate-ok: about this probe's own sampling, not the engine
+                break if taken {
+                    lowest
+                } else if samples >= 3 {
+                    0
+                } else {
+                    usize::MAX
+                };
             }
             if let Some(used) = info["data"]["tabs_used"].as_u64() {
                 if !taken {
@@ -610,10 +624,18 @@ async fn calls_during_boot_wait_for_one_browser() {
                             std::time::Instant::now() < deadline,
                             "the booting browser never took its tab slot"
                         );
+                        samples += 1;
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                     taken = true;
+                }
+                if used == 0 && started.elapsed() > Duration::from_secs(45) {
+                    // spawn_attempt's own 45 s guard cancelled this boot and
+                    // dropped its lease while the blocking build kept going:
+                    // a correct engine reads 0 after having read 1 here, so
+                    // the minimum stops being a boot-time reading.
+                    break lowest;
                 }
                 lowest = lowest.min(used as usize);
             }
