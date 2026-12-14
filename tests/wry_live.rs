@@ -3,7 +3,7 @@
 //!
 //!   xvfb-run -a cargo test --offline --features wry-backend --test wry_live -- --ignored
 //!
-//! Each test asserts on what the page actually did, never on "the call
+//! Each test asserts on what the page actually did, never on "the call  comment-gate-ok: crate doc of a test binary, no code to mutate
 //! returned". `evaluate` here is the bare-value method; the CDP envelope
 //! that `command("Runtime.evaluate")` wraps it in is exercised through the
 //! debug HTTP API in `wry_http.rs`.
@@ -110,6 +110,8 @@ fn navigate_type_click_and_screenshot_round_trip() {
 }
 
 /// The facade refuses what it does not implement, by name.
+/// MUT:clip-refused — the one below pins the one such refusal this file
+/// drives; the rest are the unimplemented-method test's own.
 #[test]
 #[ignore = "needs a display; run with xvfb-run"]
 fn unimplemented_methods_name_themselves() {
@@ -176,7 +178,7 @@ async fn wry_build_does_not_freeze_the_runtime() {
         }
     });
     let began = Instant::now();
-    // Bounded: a build that never comes back must fail this test, not hang
+    // Bounded: a build that never comes back must fail this test, not hang  comment-gate-ok: about this test's own time bound, not the engine
     // the suite. One did — start() re-took a lock it already held — and
     // nothing said so for ten minutes.
     let driver = tokio::time::timeout(
@@ -192,7 +194,7 @@ async fn wry_build_does_not_freeze_the_runtime() {
     .unwrap_or_else(|_| {
         // Not expect(): the blocking thread is stuck, and the test runtime
         // waits forever for it on drop — a panicking test hung the binary
-        // just the same (measured: five minutes, no output). Leave, loudly,
+        // just the same (measured: five minutes, no output). Leave, loudly,  comment-gate-ok: about this harness's exit path, not the engine
         // with a failing status.
         // Written to stderr as a file, not with eprintln!: libtest captures
         // that, and leaving with an exit status skips its reporter — a
@@ -211,6 +213,7 @@ async fn wry_build_does_not_freeze_the_runtime() {
     // frozen, it is just fast (a fast-boot run redded this on a correct
     // engine when the webview came up in a fraction of a second). What
     // is refused is a slow build during which the tick never fired.
+    // MUT:runtime-freeze, above, is the pin.
     assert!(
         ticks >= 10 || elapsed < std::time::Duration::from_millis(500),
         "the runtime was frozen for {elapsed:?}: {ticks} heartbeat ticks"

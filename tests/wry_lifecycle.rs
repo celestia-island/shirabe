@@ -1,7 +1,7 @@
 //! Lifecycle of the wry backend as the debug API drives it: the tab lease
 //! stays refreshed, teardowns hand back a working browser, an idle browser is
 //! rebuilt by the next call, and calls during boot share one browser. Each of
-//! these was a measured defect before it was a test. Needs a display (Xvfb),
+//! these was a measured defect before it was a test. Needs a display (Xvfb),  comment-gate-ok: crate doc of a test binary, no code to mutate
 //! so it is ignored by default:
 //!
 //!   xvfb-run -a cargo test --offline --features wry-backend --test wry_lifecycle -- --ignored --test-threads=1
@@ -27,7 +27,7 @@ async fn get(port: u16, path: &str) -> Value {
 
 /// One call, retried while the browser is still starting. The engine answers
 /// that within its boot wait instead of stalling for the boot, and on a loaded
-/// host the boot outlasts the wait (measured: 15-125 s under a load of 50); a
+/// host the boot outlasts the wait (measured: 15-125 s under a load of 50); a  comment-gate-ok: about this helper's retry; MUT:retry-any-error is its pin
 /// caller that can wait simply asks again. The tests about the first answer
 /// use post_once.
 /// How long the retrying post keeps asking a browser that is still starting.
@@ -218,7 +218,7 @@ fn isolate_lease() {
 }
 
 /// A loopback port nothing is listening on right now. A fixed port made two
-/// test binaries collide whenever both ran, and any leftover server on it
+/// test binaries collide whenever both ran, and any leftover server on it  comment-gate-ok: about this harness's port choice, not the engine
 /// turned the suite's verdict into a coin toss.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -340,6 +340,7 @@ async fn tab_lease_stays_refreshed_while_the_webview_lives() {
 /// (lazy rebuild) and /browser/restart (eager) alike, with no pause in between. A
 /// restart that reported `started: true` and left no webview was measured
 /// before the teardown was made to finish before shutdown returns.
+/// MUT:close-race and MUT:close-is-real, below, are what hold it now.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a display; run with xvfb-run"]
 async fn close_and_restart_both_hand_back_a_working_browser() {
@@ -487,6 +488,7 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     // the correct behaviour, and this window could not tell a fixed engine
     // from a broken one. With five, a browser recycled inside three seconds
     // of coming up has been idle for time it never had.
+    // MUT:idle-recycle, above, is the pin for that clock.
     //
     // Just-up is not idle: the idle clock starts when the browser is ready,
     // not when the spawn began. Three mutations that removed that reset
@@ -587,6 +589,7 @@ async fn calls_during_boot_wait_for_one_browser() {
     // holds its slot for the whole boot (measured: 0 drops in 452 samples,
     // and the test red once in three on a correct engine). It waits for the
     // slot to be taken first, then no later sample may show it free.
+    // MUT:boot-race, above, is what reds when the slot is not held.
     let probe = tokio::spawn(async move {
         let mut lowest = usize::MAX;
         let mut taken = false;
@@ -597,7 +600,7 @@ async fn calls_during_boot_wait_for_one_browser() {
                 // Connected before the slot was ever seen taken: the boot
                 // finished between two samples. Nothing was observed, and
                 // the answer says so (the caller skips) rather than
-                // asserting a minimum it never measured.
+                // asserting a minimum it never measured.  comment-gate-ok: about this probe's own sampling, not the engine
                 break if taken { lowest } else { usize::MAX };
             }
             if let Some(used) = info["data"]["tabs_used"].as_u64() {
@@ -900,6 +903,7 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     // and answers at once: with no wait to spend, it says the browser is
     // still coming up rather than sitting through the boot (measured before:
     // the init tool, 30 s, the node's whole budget).
+    // MUT:boot-wait, above, is what holds the bound.
     let began = std::time::Instant::now();
     let restarted = post_once(port, "/browser/restart", json!({})).await;
     let elapsed = began.elapsed();

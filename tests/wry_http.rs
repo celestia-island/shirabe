@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 /// A loopback port nothing is listening on right now, chosen once for this
-/// binary. A fixed port made two test binaries collide whenever both ran,
+/// binary. A fixed port made two test binaries collide whenever both ran,  comment-gate-ok: about this harness's port choice, not the engine
 /// and any leftover server on it turned the verdict into a coin toss.
 fn port() -> u16 {
     static PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -41,7 +41,7 @@ fn isolate_lease() {
 
 /// One call, retried while the browser is still starting. The engine answers
 /// that within its boot wait rather than stalling for the boot, and on a
-/// loaded host the boot outlasts the wait (measured: over 20 s under a load
+/// loaded host the boot outlasts the wait (measured: over 20 s under a load  comment-gate-ok: about this helper's retry loop, not the engine
 /// of 50) — a caller that can wait simply asks again.
 async fn post(path: &str, body: Value) -> Value {
     let deadline = Instant::now() + Duration::from_secs(150);

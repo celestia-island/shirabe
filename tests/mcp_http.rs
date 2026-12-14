@@ -37,7 +37,7 @@ impl Server {
         // it: in between, another server of this same file (its tests run in
         // parallel) can take it. A child that dies of "address already in use"
         // is started again on another port; anything else it dies of is a
-        // failure, reported at once with what it said (measured: about one
+        // failure, reported at once with what it said (measured: about one  comment-gate-ok: about this harness's port retry, not the engine
         // whole-file run in ten lost a test to that clash, after ninety
         // seconds of silence).
         for _ in 0..6 {
@@ -102,7 +102,7 @@ impl Server {
         // reached") and turn the display test into a coin toss.
         // One file per server, not per test binary: the tests run in parallel,
         // and seven servers counting themselves into one file hit the cap of
-        // three (measured: the fourth was refused "tab cap reached (3/3)", in
+        // three (measured: the fourth was refused "tab cap reached (3/3)", in  comment-gate-ok: about this harness's lease files, not the engine
         // about one whole-file run in ten).
         let lease = std::env::temp_dir().join(format!(
             "shirabe-mcp-http-{}-{port}.lease.jsonl",
@@ -215,7 +215,7 @@ fn body_after_headers(response: &str) -> String {
 /// a 503, and the protocol tests below need only the face.
 fn wait_face(server: &mut Server, port: u16, token: Option<&str>) {
     let deadline = Instant::now() + Duration::from_secs(90);
-    // A server that exits never gets a face: say so at once, with what it
+    // A server that exits never gets a face: say so at once, with what it  comment-gate-ok: about this harness's failure report, not the engine
     // printed, rather than after the deadline (one run in ten spent all of
     // it here without a word).
     let gone = |server: &mut Server| -> Option<String> {

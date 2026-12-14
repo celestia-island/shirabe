@@ -1,6 +1,6 @@
 //! On a build without the wry-backend feature, asking for the wry backend is
 //! refused by name. It used to fall through and spawn a Chromium, which is
-//! the one outcome a caller who asked for wry must never get. This binary
+//! the one outcome a caller who asked for wry must never get. This binary  comment-gate-ok: crate doc of a test binary, no code to mutate
 //! has nothing to assert when the feature is on, and is then empty.
 #![cfg(not(feature = "wry-backend"))]
 
