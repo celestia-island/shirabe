@@ -41,7 +41,7 @@ fn isolate_lease() {
 
 /// One call, retried while the browser is still starting. The engine answers
 /// that within its boot wait rather than stalling for the boot, and on a
-/// loaded host the boot outlasts the wait (measured: over 20 s under a load  comment-gate-ok: about this helper's retry loop, not the engine
+/// loaded host the boot outlasts the wait (measured: over 20 s under a load  comment-gate-ok: about the engine's boot outlasting this helper's wait loop, not the engine
 /// of 50) — a caller that can wait simply asks again.
 async fn post(path: &str, body: Value) -> Value {
     let deadline = Instant::now() + Duration::from_secs(150);

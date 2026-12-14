@@ -638,14 +638,18 @@ async fn calls_during_boot_wait_for_one_browser() {
     }
     wait_connected(port).await;
     let lowest = probe.await.unwrap();
-    if lowest == usize::MAX {
+    // Only the boot's own minimum is skipped when the boot finished between
+    // two samples: what holds once the browser is up — one tab in use, and
+    // the calls served — is asserted either way (an early return here once
+    // let a browser that never took its slot pass the lot).  comment-gate-ok: about this test's own skip, not the engine
+    if lowest != usize::MAX {
+        assert_eq!(
+            lowest, 1,
+            "a booting browser must hold its tab slot throughout"
+        );
+    } else {
         eprintln!("skipping: the boot finished before its slot was seen taken");
-        return;
     }
-    assert_eq!(
-        lowest, 1,
-        "a booting browser must hold its tab slot throughout"
-    );
     let info = get(port, "/info").await;
     assert_eq!(
         info["data"]["tabs_used"],
@@ -711,9 +715,9 @@ async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
         let state = get(port, "/engine").await;
         // The boot finished between two reads: a fast engine, and nothing
         // this test can speak to (it needs a boot still under way). That the
-        // `starting` flag rises at all is witnessed where it is consumed — the
-        // MCP face's /health says "starting" while a spawn is in flight, and
-        // its own tests cut the flag (MUT:starting-flag) — not here.
+        // `starting` flag rises at all has a witness of its own —
+        // the_starting_flag_rises_while_a_boot_is_under_way, below, which cuts
+        // the flag (MUT:starting-flag) — not this test.
         if state["data"]["connected"] == json!(true) {
             eprintln!("skipping: the boot finished before it could be seen");
             return;
@@ -859,9 +863,9 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
         let state = get(port, "/engine").await;
         // The boot finished between two reads: a fast engine, and nothing
         // this test can speak to (it needs a boot still under way). That the
-        // `starting` flag rises at all is witnessed where it is consumed — the
-        // MCP face's /health says "starting" while a spawn is in flight, and
-        // its own tests cut the flag (MUT:starting-flag) — not here.
+        // `starting` flag rises at all has a witness of its own —
+        // the_starting_flag_rises_while_a_boot_is_under_way, below, which cuts
+        // the flag (MUT:starting-flag) — not this test.
         if state["data"]["connected"] == json!(true) {
             eprintln!("skipping: the boot finished before it could be seen");
             return;
