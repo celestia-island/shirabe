@@ -2959,8 +2959,10 @@ async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<
 }
 
 /// Spawn a browser under the tab-cap lease, recording failures on `state`.
-/// Bounded to 45s like the boot path. Returns without touching the engine
-/// label: spawn_with_guard does that, for every way out of here.
+/// Runs to completion rather than under a timeout (see the note in the body);
+/// the in-flight count carries "still starting" to callers meanwhile. Returns
+/// without touching the engine label: spawn_with_guard does that, for every
+/// way out of here.
 async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
     // Opt-in: the default stays scratch-and-gone so nothing changes for
     // callers that never asked for a persistent profile. A malformed value is
@@ -2978,33 +2980,32 @@ async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<Bro
         tab_override,
         profile_dir,
     };
-    match tokio::time::timeout(
-        Duration::from_secs(45),
-        spawn_browser(
-            state.base_url.clone(),
-            None,
-            state.console_log.clone(),
-            state.errors.clone(),
-            state.network.clone(),
-            state.websockets.clone(),
-            opts,
-        ),
+    // No timeout around the attempt. A timeout cancelled the future, and the
+    // tab lease lives in it: a boot that outlived the bound went on building
+    // in the blocking pool with its lease dropped (/info read tabs_used 0
+    // with a webview alive), and the call that waited got
+    // "browser spawn timed out after 45s" — neither served nor still
+    // starting (a reviewer saw it twice in ten whole-file runs). The attempt
+    // now runs to completion: the in-flight count answers "still starting"
+    // while it does, and the lease goes with the browser it built.
+    match spawn_browser(
+        state.base_url.clone(),
+        None,
+        state.console_log.clone(),
+        state.errors.clone(),
+        state.network.clone(),
+        state.websockets.clone(),
+        opts,
     )
     .await
     {
-        Ok(Ok(b)) => {
+        Ok(b) => {
             *state.spawn_error.write().await = None;
             Some(Arc::new(b))
         }
-        Ok(Err(e)) => {
+        Err(e) => {
             tracing::error!("[debug-browser] Failed: {e}");
             *state.spawn_error.write().await = Some(e);
-            None
-        }
-        Err(_) => {
-            tracing::error!("[debug-browser] Timed out after 45s");
-            *state.spawn_error.write().await =
-                Some("browser spawn timed out after 45s".to_string());
             None
         }
     }

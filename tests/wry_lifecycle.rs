@@ -630,13 +630,6 @@ async fn calls_during_boot_wait_for_one_browser() {
                     }
                     taken = true;
                 }
-                if used == 0 && started.elapsed() > Duration::from_secs(45) {
-                    // spawn_attempt's own 45 s guard cancelled this boot and
-                    // dropped its lease while the blocking build kept going:
-                    // a correct engine reads 0 after having read 1 here, so
-                    // the minimum stops being a boot-time reading.
-                    break lowest;
-                }
                 lowest = lowest.min(used as usize);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
