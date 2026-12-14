@@ -1440,7 +1440,11 @@ pub(super) async fn spawn_browser(
 /// The label `/info` reports for the backend this process drives.
 fn active_backend_label() -> String {
     let selected = crate::backend::Backend::from_env();
-    #[cfg(feature = "wry-backend")]
+    // The label says what this build was asked to drive, feature or no
+    // feature: a process that asked for wry on a build without the feature
+    // cannot come up at all, and reading it as "chromium" here let /console
+    // fall through to an empty list for it — the shape the refusal exists to
+    // remove, one build flag away (a reviewer built --features mcp alone).
     if matches!(selected, crate::backend::Backend::Wry) {
         return "wry".to_string();
     }

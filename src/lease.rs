@@ -229,6 +229,77 @@ mod tests {
         unsafe { std::env::remove_var("SHIRABE_MAX_TABS") };
     }
 
+    /// A reader that catches a write sees the whole old list or the whole new
+    /// one, never a truncated file. In-place truncation left a window in
+    /// which a reader saw nothing — `/info` reported `tabs_used: 0` for a
+    /// browser that was up, and a caller could believe the cap was free.
+    /// The race is a real one (a watchdog refreshes the lease every second),
+    /// so the test reproduces it with a reader of its own rather than by
+    /// timing a display suite.
+    ///
+    /// MUT:lease-atomic -- truncate the file in place before writing, and the
+    /// reader sees a partial list.
+    #[test]
+    fn a_reader_never_sees_a_truncated_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "shirabe-lease-atomic-{}-{:x}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lease.jsonl");
+        let entry = |id: &str| Entry {
+            id: id.to_string(),
+            hb: now_ms(),
+        };
+        write_entries(&file, &[entry("a")]).unwrap();
+        let readers = 4;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..readers {
+            let file = file.clone();
+            let stop = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut partial = 0;
+                let mut empty = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    if text.is_empty() {
+                        empty += 1;
+                        continue;
+                    }
+                    for line in text.lines() {
+                        if serde_json::from_str::<Entry>(line).is_err() {
+                            partial += 1;
+                        }
+                    }
+                }
+                (partial, empty)
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut round = 0;
+        while std::time::Instant::now() < deadline {
+            round += 1;
+            if round % 2 == 0 {
+                write_entries(&file, &[entry("a"), entry("b")]).unwrap();
+            } else {
+                write_entries(&file, &[entry("a")]).unwrap();
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut partial = 0;
+        let mut empty = 0;
+        for h in handles {
+            let (p, e) = h.join().unwrap();
+            partial += p;
+            empty += e;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(partial, 0, "a reader saw a half-written entry");
+        assert_eq!(empty, 0, "a reader saw an empty lease for a live entry");
+    }
+
     #[test]
     #[serial_test::serial]
     fn acquire_honors_cap_and_override() {

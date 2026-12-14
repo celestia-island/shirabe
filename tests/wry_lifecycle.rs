@@ -960,6 +960,19 @@ async fn a_failed_boot_is_named_by_every_later_call() {
     assert!(named.contains("bogus"), "{info}");
     let engine = get(port, "/engine").await;
     assert_eq!(engine["data"]["starting"], json!(false), "{engine}");
+    // The console is "not captured" on wry whether or not a browser is up.
+    // Keyed on the status label, the refusal fell through to an empty list
+    // as soon as the engine read "none" — a dead wry engine answered 200
+    // with no entries, the shape /console exists to remove, and the live-
+    // engine test could not see it. MUT:console-dead -- key the refusal on
+    // the status label again and this reads a list where the refusal belongs.
+    let console = get(port, "/console").await;
+    assert_eq!(console["ok"], json!(false), "{console}");
+    let message = console["error"].as_str().unwrap_or("");
+    assert!(
+        message.contains("does not capture console output"),
+        "a dead wry engine must still say its console is not captured: {console}"
+    );
 }
 
 /// The accept half of the profile policy: a derived value is resolved per

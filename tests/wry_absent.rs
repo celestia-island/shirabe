@@ -125,4 +125,18 @@ async fn asking_for_wry_without_the_feature_is_refused_by_name() {
             .contains("no wry-backend feature"),
         "{answer}"
     );
+    // And the console is "not captured" here too. The refusal asks which
+    // backend was asked for; a label that read the request as "chromium"
+    // when the feature was compiled out let /console answer 200 with an
+    // empty list for a process that asked for wry — the same shape as on a
+    // dead engine, one build flag away. MUT:console-no-feature -- map the
+    // requested wry to "chromium" again and this reads a list.
+    let (status, console) = request(port, "GET", "/console", "").expect("the API answers");
+    assert_eq!(status, 200, "{console}");
+    assert_eq!(console["ok"], json!(false), "{console}");
+    let message = console["error"].as_str().unwrap_or("");
+    assert!(
+        message.contains("does not capture console output"),
+        "a build without the feature must still say the console is not captured: {console}"
+    );
 }
