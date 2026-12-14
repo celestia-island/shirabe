@@ -4208,6 +4208,24 @@ mod tests {
             code.contains("Some(exhausted_wait_reason(last.as_deref(), in_flight))"),
             "the write no longer passes the flag it read"
         );
+        // ...and the flag is bound exactly once in ensure_browser: a second
+        // `let in_flight = true;` after the pinned line shadowed it while the
+        // text still read right (a reviewer did that; the behavioural pin
+        // caught it, this one did not). MUT:in-flight-shadow -- add the
+        // shadow, and this fails.
+        let ensure_start = code
+            .find("async fn ensure_browser(")
+            .expect("ensure_browser");
+        // Past the signature: a search for the next `async fn ` from the start
+        // would find the signature itself and leave an empty body.
+        let ensure_body = &code[ensure_start + "async fn ".len()..];
+        let ensure_body =
+            &ensure_body[..ensure_body.find("async fn ").unwrap_or(ensure_body.len())];
+        assert_eq!(
+            ensure_body.matches("let in_flight =").count(),
+            1,
+            "in_flight is bound more than once in ensure_browser"
+        );
         // ...and a replacement spawn starts with no failure on record: the
         // stale handle is dropped, the record is cleared, and only then is
         // the spawn started. With the clear gone, the branch below it read a
