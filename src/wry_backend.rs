@@ -732,8 +732,6 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
 mod tests {
     use super::{REPLY_CHANNEL, load_waiter_answered, wrap_script};
 
-    // MUT:reply-channel-name -- rename the channel in the wrapper without
-    // renaming the registration and this test goes red.
     #[test]
     fn a_load_waiter_is_answered_only_for_its_own_page() {
         let target = "https://example.test/form";
@@ -752,6 +750,27 @@ mod tests {
         // A navigation to the blank page is answered by the blank page: an
         // explicit target is the target, whatever it is.
         assert!(load_waiter_answered("about:blank", "about:blank"));
+    }
+
+    // MUT:reply-channel-name -- rename the channel in the wrapper without
+    // renaming the registration and this test goes red.
+    /// The accept rule is used at its one call site. The rule itself is
+    /// pinned as a function above; a call site replaced with an
+    /// unconditional arm left the whole wry HTTP suite green.
+    /// MUT:load-waiter-call -- replace the guard with any-match and this
+    /// fails.
+    #[test]
+    fn the_load_waiter_call_site_asks_the_rule() {
+        // Halves, so this test's own text cannot satisfy the check.
+        let call = concat!("if load_waiter_answered(target, &url) => guard", ".take()");
+        let source = include_str!("wry_backend.rs");
+        assert!(source.contains(call), "the handler no longer asks the rule");
+        let take = concat!("=> guard", ".take()");
+        assert_eq!(
+            source.matches(take).count(),
+            1,
+            "a second guard.take() arm appeared"
+        );
     }
 
     #[test]

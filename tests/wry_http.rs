@@ -167,6 +167,20 @@ async fn debug_api_drives_a_real_webview() {
     assert_eq!(fun["ok"], json!(true), "{fun}");
     assert_eq!(fun["data"]["result"], json!(null), "{fun}");
 
+    // A cyclic object and a BigInt are not JSON either: they come back as
+    // null, not as an error naming JSON. MUT:eval-null -- drop the
+    // JSON round-trip and these answer an error instead.
+    let cyc = post(
+        "/evaluate",
+        json!({ "expression": "(() => { const o = {}; o.self = o; return o; })()" }),
+    )
+    .await;
+    assert_eq!(cyc["ok"], json!(true), "{cyc}");
+    assert_eq!(cyc["data"]["result"], json!(null), "{cyc}");
+    let big = post("/evaluate", json!({ "expression": "1n" })).await;
+    assert_eq!(big["ok"], json!(true), "{big}");
+    assert_eq!(big["data"]["result"], json!(null), "{big}");
+
     let dom = get("/dom?selector=%23q").await;
     assert_eq!(dom["ok"], json!(true), "{dom}");
     assert_eq!(dom["data"]["tag"], json!("input"), "{dom}");

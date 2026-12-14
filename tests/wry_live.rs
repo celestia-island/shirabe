@@ -207,8 +207,12 @@ async fn wry_build_does_not_freeze_the_runtime() {
     let elapsed = began.elapsed();
     heartbeat.abort();
     let ticks = ticks.load(Ordering::SeqCst);
+    // A tick is 50 ms: a build that finishes in under ten ticks is not
+    // frozen, it is just fast (a fast-boot run redded this on a correct
+    // engine when the webview came up in a fraction of a second). What
+    // is refused is a slow build during which the tick never fired.
     assert!(
-        ticks >= 10,
+        ticks >= 10 || elapsed < std::time::Duration::from_millis(500),
         "the runtime was frozen for {elapsed:?}: {ticks} heartbeat ticks"
     );
     assert!(
