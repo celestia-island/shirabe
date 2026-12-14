@@ -3716,7 +3716,13 @@ async fn console_handler(
     // arrive as websocket events. The wry backend has no event channel, so an
     // empty buffer there means "not captured", not "nothing was logged" —
     // answer that instead of an empty list that reads as a clean console.
-    if state.engine_label() == "wry" {
+    //
+    // The question is which backend this build was *configured* to drive, not
+    // whether one is up: `engine_label()` reads "none" after a failed boot,
+    // and the refusal then fell through to an empty list — the very shape this
+    // branch exists to remove (a reviewer started a wry engine with no display
+    // and /console answered 200 with no entries).
+    if active_backend_label() == "wry" {
         return ResponseJson(ApiResponse::err(
             "the wry backend does not capture console output; hook console.* with /evaluate and read it back",
         ));

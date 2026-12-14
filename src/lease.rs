@@ -103,16 +103,36 @@ fn live_entries(path: &PathBuf) -> Vec<Entry> {
         .collect()
 }
 
+/// Written to a sibling and renamed into place: a reader that catches the
+/// write must see the old file or the new one, never a truncated one. In
+/// place truncation made `/info` report `tabs_used: 0` spuriously — a
+/// reviewer's watchdog cut then read green or red depending on the moment,
+/// and the same window would let a caller believe the tab cap was free.
 fn write_entries(path: &PathBuf, entries: &[Entry]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)?;
-    for e in entries {
-        writeln!(file, "{}", serde_json::to_string(e).unwrap_or_default())?;
+    // A staging name of its own per write: two writers sharing one would
+    // rename each other's file away and the second would fail with ENOENT
+    // (a restart then answered "failed to write tab lease file").
+    let staging = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    ));
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&staging)?;
+        for e in entries {
+            writeln!(file, "{}", serde_json::to_string(e).unwrap_or_default())?;
+        }
+        file.flush()?;
+        file.sync_all()?;
     }
-    file.flush()
+    std::fs::rename(&staging, path)
 }
 
 /// A held tab slot. Dropping it (or letting it die) releases the slot.
