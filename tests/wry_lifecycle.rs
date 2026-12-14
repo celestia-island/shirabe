@@ -604,9 +604,9 @@ async fn calls_during_boot_wait_for_one_browser() {
                 // Connected before the slot was ever seen taken. Two things
                 // look like this: a boot that finished between two samples
                 // (nothing was observed, the caller skips) and a boot that
-                // was sampled while it ran and never showed the slot held
+                // was sampled while it ran and never showed the slot held  comment-gate-ok: about this probe's own sampling, not the engine
                 // (the lease was taken only once the browser was up — a
-                // regression this test exists to catch). Samples tell them
+                // regression this test exists to catch). Samples tell them  comment-gate-ok: about this probe's own sampling, not the engine
                 // apart: one read can land before the lease is taken, three
                 // cannot all be that.  comment-gate-ok: about this probe's own sampling, not the engine
                 break if taken {
