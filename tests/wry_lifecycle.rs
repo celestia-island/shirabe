@@ -706,15 +706,17 @@ async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let state = get(port, "/engine").await;
-        if state["data"]["starting"] == json!(true) {
-            break;
-        }
-        // A boot that finishes before the first read is a fast engine, not
-        // a missing state: this test needs a boot still under way, and has
-        // nothing to say when there was none to catch.
+        // The boot finished between two reads: a fast engine, and nothing
+        // this test can speak to (it needs a boot still under way). That the
+        // `starting` flag rises at all is witnessed where it is consumed — the
+        // MCP face's /health says "starting" while a spawn is in flight, and
+        // its own tests cut the flag (MUT:starting-flag) — not here.
         if state["data"]["connected"] == json!(true) {
             eprintln!("skipping: the boot finished before it could be seen");
             return;
+        }
+        if state["data"]["starting"] == json!(true) {
+            break;
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -852,15 +854,17 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let state = get(port, "/engine").await;
-        if state["data"]["starting"] == json!(true) {
-            break;
-        }
-        // A boot that finishes before the first read is a fast engine, not
-        // a missing state: this test needs a boot still under way, and has
-        // nothing to say when there was none to catch.
+        // The boot finished between two reads: a fast engine, and nothing
+        // this test can speak to (it needs a boot still under way). That the
+        // `starting` flag rises at all is witnessed where it is consumed — the
+        // MCP face's /health says "starting" while a spawn is in flight, and
+        // its own tests cut the flag (MUT:starting-flag) — not here.
         if state["data"]["connected"] == json!(true) {
             eprintln!("skipping: the boot finished before it could be seen");
             return;
+        }
+        if state["data"]["starting"] == json!(true) {
+            break;
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -1026,6 +1030,49 @@ async fn a_failed_boot_is_named_by_every_later_call() {
     assert!(
         message.contains("does not capture console output"),
         "a dead wry engine must still say its console is not captured: {console}"
+    );
+}
+
+/// The `starting` flag rises while a boot is under way, and `/engine` is
+/// where it is read. It had no witness of its own: the tests that watch a
+/// boot skip when it finishes before they can see it, and a flag reported
+/// always false left every suite green (MUT:starting-flag — report it always
+/// false and this fails). The boot is made slow enough to be seen by the
+/// display it runs on: a webview build is 2-31 s here, and the flag is
+/// sampled from the moment the spawn is counted.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a display; run with xvfb-run"]
+async fn the_starting_flag_rises_while_a_boot_is_under_way() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let port = free_port();
+    serve(port).await;
+    // The first call starts the boot; the flag is read from then on.
+    let trigger = tokio::spawn(async move {
+        post_once(port, "/evaluate", json!({ "expression": "(() => 1)()" })).await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut saw_starting = false;
+    loop {
+        let state = get(port, "/engine").await;
+        if state["data"]["starting"] == json!(true) {
+            saw_starting = true;
+            break;
+        }
+        if state["data"]["connected"] == json!(true) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the boot neither started nor connected: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = trigger.await;
+    assert!(
+        saw_starting,
+        "the boot was never reported starting on /engine"
     );
 }
 
