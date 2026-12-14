@@ -3088,12 +3088,15 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                     }
                     // Dead or missing: drop the stale handle (releases its tab
                     // slot) and spawn a replacement under the lease.
-                    state.browser.write().await.take();
-                    // The count is up before the record is cleared: a call
-                    // that lands between the clear and the raise used to
-                    // answer "No browser available" (one of 1500 at a
-                    // refused profile; widened, 492 of 500).
+                    // The count is up before anything else in this arm: a
+                    // call that lands after the stale handle is dropped but
+                    // before the raise reads no browser, no failure and no
+                    // spawn in flight, and answers "No browser available"
+                    // (measured in the gap after the drop, widened: 261 of
+                    // 288; before the raise was moved over the clear, 492 of
+                    // 500 in that one).
                     state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
+                    state.browser.write().await.take();
                     *state.spawn_error.write().await = None;
                     let boot_state = state.clone();
                     tokio::spawn(async move {
@@ -4315,14 +4318,15 @@ mod tests {
             spawn != usize::MAX,
             "ensure_browser no longer starts its replacement with tokio::spawn"
         );
-        // Raise before the clear: a call that lands between them must not
-        // read an empty failure record and answer "No browser available".
-        // Measured 1 of 1500 at a refused profile; widening the window made
-        // 492 of 500. MUT:raise-before-clear -- swap those two lines back
-        // and this fails.
+        // Raise first of all: a call that lands after the drop, or after the
+        // clear, must not read no-browser/no-failure/no-spawn and answer
+        // "No browser available". Measured in the gap after the drop
+        // (261 of 288 widened) and after the clear (492 of 500 widened).
+        // MUT:raise-before-clear -- move the raise behind the drop or the
+        // clear, and this fails.
         assert!(
-            drop < raise && raise < clear && clear < spawn,
-            "drop, then raise, then clear, then spawn: {drop} {raise} {clear} {spawn}"
+            raise < drop && drop < clear && clear < spawn,
+            "raise, then drop, then clear, then spawn: {raise} {drop} {clear} {spawn}"
         );
         // ...and the count is raised by the caller immediately before each
         // spawn, not inside the task: moving it into the spawned closure —

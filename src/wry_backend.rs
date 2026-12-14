@@ -752,8 +752,6 @@ mod tests {
         assert!(load_waiter_answered("about:blank", "about:blank"));
     }
 
-    // MUT:reply-channel-name -- rename the channel in the wrapper without
-    // renaming the registration and this test goes red.
     /// The accept rule is used at its one call site. The rule itself is
     /// pinned as a function above; a call site replaced with an
     /// unconditional arm left the whole wry HTTP suite green.
@@ -773,6 +771,8 @@ mod tests {
         );
     }
 
+    // MUT:reply-channel-name -- rename the channel in the wrapper without
+    // renaming the registration and this test goes red.
     #[test]
     fn wrapper_posts_through_the_registered_channel() {
         let wrapped = wrap_script(7, "return 1;");
