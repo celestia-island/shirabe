@@ -3080,12 +3080,12 @@ async fn connected_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
 /// for the lock unbounded made such a request stall for the whole boot
 /// (measured on a loaded machine: a call sent 1.2 s after start died at the
 /// caller's 30 s timeout in four runs out of five, as an HTTP failure).
-async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
+async fn ensure_browser(state: &DebugState) -> Result<Arc<BrowserHandle>, String> {
     let deadline = tokio::time::Instant::now() + boot_wait();
     let mut spawn_started = false;
     loop {
         if let Some(b) = connected_browser(state).await {
-            return Some(b);
+            return Ok(b);
         }
         if !spawn_started {
             match tokio::time::timeout_at(deadline, Arc::clone(&state.browser_lock).lock_owned())
@@ -3095,7 +3095,7 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                 // request starts one, and does not wait for it here.
                 Ok(guard) => {
                     if let Some(b) = connected_browser(state).await {
-                        return Some(b);
+                        return Ok(b);
                     }
                     // Dead or missing: drop the stale handle (releases its tab
                     // slot) and spawn a replacement under the lease.
@@ -3126,10 +3126,12 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                 // is over.
                 Err(_) => break,
             }
-        } else if state.spawn_error.read().await.is_some() {
+        } else if let Some(why) = state.spawn_error.read().await.clone() {
             // The spawn this request started has finished, and it failed:
-            // report why rather than "still starting".
-            return None;
+            // report why rather than "still starting" — the reason is read
+            // here, once, and returned; the shared slot is not read again
+            // after this (a concurrent spawn clears it; round 39, seams lane).
+            return Err(why);
         }
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => break,
@@ -3137,7 +3139,7 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
         }
     }
     if let Some(b) = connected_browser(state).await {
-        return Some(b);
+        return Ok(b);
     }
     // Say "still starting" only while something really is: a spawn in flight.
     // Otherwise why the browser is missing is whatever the last failure said,
@@ -3150,8 +3152,14 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
     // happening over a real refusal.
     let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;
     let last = state.spawn_error.read().await.clone();
-    *state.spawn_error.write().await = Some(exhausted_wait_reason(last.as_deref(), in_flight));
-    None
+    let reason = exhausted_wait_reason(last.as_deref(), in_flight);
+    *state.spawn_error.write().await = Some(reason.clone());
+    // The reason travels in the return value, not through the shared slot: a
+    // concurrent spawn clears that slot (the `= None` where a new attempt
+    // begins) between this write and the caller's read, and the
+    // caller then said "No browser available" over a real refusal (8 in
+    // 10,000 under burst; round 39, seams lane, bound by a diagnostic build).
+    Err(reason)
 }
 
 /// What /info says once a request's wait for a starting browser ran out:
@@ -3179,11 +3187,11 @@ async fn browser_error_text(state: &DebugState) -> String {
 
 /// `503` response carrying the spawn failure (tab cap warnings included).
 async fn browser_unavailable<T: Serialize>(
-    state: &DebugState,
+    reason: String,
 ) -> (StatusCode, ResponseJson<ApiResponse<T>>) {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        ResponseJson(ApiResponse::<T>::err(browser_error_text(state).await)),
+        ResponseJson(ApiResponse::<T>::err(reason)),
     )
 }
 
@@ -3431,8 +3439,9 @@ async fn info_handler(State(state): State<DebugState>) -> impl IntoResponse {
 }
 
 async fn ready_handler(State(state): State<DebugState>) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<ReadyResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<ReadyResponse>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br.send(BrowserCommand::IsReady { resp: tx }).await.is_err() {
@@ -3466,8 +3475,9 @@ async fn navigate_handler(
     State(state): State<DebugState>,
     Json(req): Json<NavigateRequest>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<NavigateResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<NavigateResponse>(reason).await,
     };
     // Treat absolute schemes as-is; only relative paths get resolved against
     // the app's dev-server base_url.
@@ -3499,8 +3509,9 @@ async fn history_step(
     state: &DebugState,
     back: bool,
 ) -> ResponseJson<ApiResponse<serde_json::Value>> {
-    let Some(br) = ensure_browser(state).await else {
-        return ResponseJson(ApiResponse::err(browser_error_text(state).await));
+    let br = match ensure_browser(state).await {
+        Ok(br) => br,
+        Err(reason) => return ResponseJson(ApiResponse::err(reason)),
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3521,8 +3532,9 @@ async fn screenshot_handler(
     State(state): State<DebugState>,
     Json(params): Json<ScreenshotParams>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<ScreenshotResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<ScreenshotResponse>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3543,8 +3555,9 @@ async fn click_handler(
     State(state): State<DebugState>,
     Json(req): Json<ClickRequest>,
 ) -> (StatusCode, ResponseJson<ApiResponse<()>>) {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3564,8 +3577,9 @@ async fn type_handler(
     State(state): State<DebugState>,
     Json(req): Json<TypeRequest>,
 ) -> (StatusCode, ResponseJson<ApiResponse<()>>) {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3588,8 +3602,9 @@ async fn press_handler(
     State(state): State<DebugState>,
     Json(req): Json<PressRequest>,
 ) -> (StatusCode, ResponseJson<ApiResponse<()>>) {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3609,8 +3624,9 @@ async fn scroll_handler(
     State(state): State<DebugState>,
     Json(req): Json<ScrollRequest>,
 ) -> (StatusCode, ResponseJson<ApiResponse<()>>) {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     let (x, y) = match req.direction.as_deref() {
@@ -3639,8 +3655,9 @@ async fn evaluate_handler(
     State(state): State<DebugState>,
     Json(req): Json<EvaluateRequest>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<EvaluateResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<EvaluateResponse>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3682,8 +3699,9 @@ async fn wait_for_selector_handler(
     State(state): State<DebugState>,
     Json(req): Json<WaitForSelectorRequest>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<WaitForSelectorResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<WaitForSelectorResponse>(reason).await,
     };
 
     let start = std::time::Instant::now();
@@ -3792,8 +3810,9 @@ async fn dom_query_handler(
     State(state): State<DebugState>,
     Query(params): Query<DomQueryParams>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<DomNodeResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<DomNodeResponse>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3813,8 +3832,9 @@ async fn dom_query_handler(
 }
 
 async fn viewport_handler(State(state): State<DebugState>) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<ViewportResponse>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<ViewportResponse>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3831,8 +3851,9 @@ async fn resize_handler(
     State(state): State<DebugState>,
     Json(req): Json<ResizeRequest>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (w, h) = match req.preset.as_deref() {
         Some("mobile") => (375, 812),
@@ -3870,8 +3891,9 @@ async fn drag_handler(
     State(state): State<DebugState>,
     Json(req): Json<DragRequest>,
 ) -> (StatusCode, ResponseJson<ApiResponse<()>>) {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<()>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<()>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3893,8 +3915,9 @@ async fn a11y_handler(
     State(state): State<DebugState>,
     Query(params): Query<A11yQueryParams>,
 ) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<Vec<A11yNode>>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<Vec<A11yNode>>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -3955,8 +3978,9 @@ async fn execute_batch_op(
     state: &DebugState,
     op: BatchOperation,
 ) -> Result<serde_json::Value, String> {
-    let Some(br) = ensure_browser(state).await else {
-        return Err(browser_error_text(state).await);
+    let br = match ensure_browser(state).await {
+        Ok(br) => br,
+        Err(reason) => return Err(reason),
     };
     match op {
         BatchOperation::Navigate { url, wait_for } => {
@@ -4095,8 +4119,9 @@ async fn network_handler(State(state): State<DebugState>) -> impl IntoResponse {
 }
 
 async fn performance_handler(State(state): State<DebugState>) -> impl IntoResponse {
-    let Some(br) = ensure_browser(&state).await else {
-        return browser_unavailable::<PerformanceMetrics>(&state).await;
+    let br = match ensure_browser(&state).await {
+        Ok(br) => br,
+        Err(reason) => return browser_unavailable::<PerformanceMetrics>(reason).await,
     };
     let (tx, rx) = oneshot::channel();
     if br
@@ -4800,8 +4825,12 @@ mod tests {
                 .count(),
             1
         );
+        // The reason is bound once and then both stored and returned: the
+        // store keeps /info honest, the return keeps the caller's answer
+        // off the shared slot (a concurrent spawn clears it between the two).
         assert!(
-            code.contains("Some(exhausted_wait_reason(last.as_deref(), in_flight))"),
+            code.contains("let reason = exhausted_wait_reason(last.as_deref(), in_flight);")
+                && code.contains("Some(reason.clone())"),
             "the write no longer passes the flag it read"
         );
         // ...and the flag is bound exactly once in ensure_browser: a second
