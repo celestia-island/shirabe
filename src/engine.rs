@@ -4858,6 +4858,38 @@ mod tests {
         // one hung wry_live to its bound). A declaration whose type mentions the
         // guard, or a bare `let mut <name>;` followed by an assignment inside the
         // block, is refused wherever it sits.
+        // The type need not be spelled out: a `Vec<MutexGuard<..>>` field, a Box,
+        // a closure that captures it (round 41, full-diff lane: `keep.push(built)`
+        // into a Vec, green with zero compiler warnings). So the rule is not about
+        // the type's name but about the block's value: nothing the block binds the
+        // lock to may leave it. Every name assigned in the block (the scan above) is
+        // checked; and a `let mut <name>;` before the block that the block assigns is
+        // refused whatever its type. A Vec push is an assignment to the Vec through
+        // a method call, so the method-call argument is read too.
+        for line in block_src.lines() {
+            let code = line.split_once("//").map_or(line, |(c, _)| c);
+            for marker in [
+                ".push(",
+                ".insert(",
+                ".replace(",
+                ".swap(",
+                ".extend(",
+                ".assign(",
+            ] {
+                if let Some(at) = code.find(marker) {
+                    let rest = &code[at + marker.len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if bound.contains(&name) {
+                        panic!(
+                            "the lock binding `{name}` is moved out of the block through {marker}: the guard escapes it"
+                        );
+                    }
+                }
+            }
+        }
         let guard_decl = new_locked
             .find("MutexGuard")
             .is_some_and(|at| at < block_start);

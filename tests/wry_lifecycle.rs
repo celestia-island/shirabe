@@ -827,6 +827,14 @@ async fn a_successful_restart_puts_the_engine_label_back() {
     let reason = refused["error"].as_str().unwrap_or("");
     assert!(!reason.contains("still starting"), "{refused}");
     assert!(!reason.is_empty(), "{refused}");
+    // ...and it names the refusal. A hardcoded "No browser available" passed all
+    // three checks above (round 41, full-diff lane: the in-task read replaced by
+    // that string left this test green). The reason the task read is the profile
+    // problem, and that is what the answer must carry.
+    assert!(
+        reason.contains("bogus"),
+        "the refused restart does not name the profile problem: {refused}"
+    );
     // The operator fixes the configuration; the next spawn must succeed,
     // and the label must say so.
     // SAFETY: as above.
