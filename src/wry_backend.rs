@@ -751,7 +751,7 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
     // ...and the flag that says the loop has a webview is set in the same
     // callback that inserts it, so a close() cannot see one without the other.
     if let Some(Ok(handle)) = LOOP.get()
-        && let Ok(mut built) = handle.built.try_lock()
+        && let Ok(mut built) = handle.built.lock()
     {
         *built = true;
     }

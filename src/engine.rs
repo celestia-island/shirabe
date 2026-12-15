@@ -4616,6 +4616,77 @@ mod tests {
     /// where the witness lives, because a test cannot catch its own revert.
     /// MUT:slot-samples -- put the old `break if taken { lowest } else {
     /// usize::MAX }` back and this fails.
+    /// MUT:built-flag-with-the-map -- the flag that says the loop has a webview
+    /// moves with the map that holds it, or a close leaves one without the
+    /// other: an empty map marked built, the next driver skips the build, and
+    /// every evaluate waits out its 25 s (round 37, bound by a reviewer; round
+    /// 38 found the fix had no witness -- three cuts of it left every suite
+    /// green, because with one server the webview is still there to answer).
+    /// The invariant is structural and so is the pin: the insert and the raise
+    /// are one GTK-thread callback, the clear and the drop are another, and the
+    /// GTK thread serialises the two -- so the pair cannot be seen apart. This
+    /// reads both callbacks and requires the pair to sit inside each.
+    #[test]
+    fn the_built_flag_moves_with_the_map() {
+        let code = include_str!("wry_backend.rs");
+        let body = |name: &str| {
+            let at = code.find(name).expect(name);
+            let rest = &code[at + name.len()..];
+            let open = rest.find('{').expect("the body");
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (i, ch) in rest[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            &rest[open..end]
+        };
+        // build_instance: the raise and the insert, in that order, same body.
+        let build = body("fn build_instance(");
+        let raise = build.find("*built = true;").expect("the raise");
+        let insert = build.find("instances.insert(").expect("the insert");
+        assert!(
+            raise < insert,
+            "the flag is raised after the insert: a close between them is the round-37 window"
+        );
+        // close(): the clear and the drop, same body, and a lock rather than a try.
+        let close = body("async fn close(&self)");
+        let clear = close.find("instances.clear()").expect("the clear");
+        let drop = close.find("*built = false;").expect("the drop");
+        assert!(
+            clear < drop,
+            "the flag is dropped before the map is cleared"
+        );
+        let close_code: String = close
+            .lines()
+            .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !close_code.contains("try_lock"),
+            "close() tries the flag: a collision leaves an empty map marked built"
+        );
+        // And the guard is not held across the build wait in new_locked.
+        let new_locked = body("fn new_locked(");
+        let wait_at = new_locked.find("built_rx.recv()").expect("the wait");
+        // The guard lives in its own block, closed before the wait. No block
+        // (a bare `let built = …lock()`), or one closed after the wait, is the
+        // held-across shape; both fail closed here.
+        let guard_end = new_locked.find("};");
+        assert!(
+            guard_end.is_some_and(|end| end < wait_at),
+            "the guard is held across the build wait: build_instance's lock would deadlock"
+        );
+    }
     #[test]
     fn the_slot_probe_counts_its_pre_connect_samples() {
         let probe = include_str!("../tests/wry_lifecycle.rs");
