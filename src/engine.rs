@@ -4316,15 +4316,49 @@ mod tests {
     /// so this is the one witness the fix has.
     #[test]
     fn no_clock_ends_a_build() {
+        // A clock call, not the word: idle recycling is named `idle_timeout`
+        // and is the watchdog's business, not a bound on the build.
+        let has_clock = |s: &str| {
+            s.contains("tokio::time::timeout")
+                || s.contains("recv_timeout")
+                || s.contains("timeout_at(")
+                || s.contains(".timeout(")
+                || s.contains("sleep_until(")
+        };
+        let strip = |s: &str| -> String {
+            s.lines()
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body_of = |code: &str, name: &str| -> String {
+            let at = code
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &code[at + name.len()..];
+            let end = rest.find("async fn ").unwrap_or(rest.len());
+            strip(&rest[..end])
+        };
+        // The build's own chain in wry_backend: start, new, new_locked,
+        // loop_handle and build_instance. A 45 s clock around the spawn_blocking
+        // inside start left every suite green — the witness read two spellings,
+        // and the round-29 bug lived in this file. Each function's code, read
+        // past its signature.
         let wry_backend = include_str!("wry_backend.rs");
-        assert!(
-            !wry_backend.contains("recv_timeout"),
-            "the webview build waits on a clock again"
-        );
-        assert!(
-            !wry_backend.contains("DEFAULT_BUILD_TIMEOUT"),
-            "a build timeout constant is back"
-        );
+        for name in [
+            "pub async fn start(",
+            "pub fn new(",
+            "fn new_locked(",
+            "fn loop_handle(",
+            "fn build_instance(",
+        ] {
+            let body = body_of(wry_backend, name);
+            assert!(body.trim().len() > 40, "{name} read an empty body");
+            assert!(
+                !has_clock(&body),
+                "wry_backend's {name} is bounded again: a cancelled build drops its lease"
+            );
+        }
         // Every function on the chain that holds the tab lease on the wry
         // path, code only, read past its own signature (a search from the
         // start finds the signature and reads nothing — a reviewer put the
@@ -4336,20 +4370,6 @@ mod tests {
         // Only the engine's own code: this test's string literals name the
         // same spellings and would be read as the thing they describe.
         let code = &code[..code.find("mod tests {").expect("the tests")];
-        let strip = |s: &str| -> String {
-            s.lines()
-                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        // A clock call, not the word: idle recycling is named `idle_timeout`
-        // and is the watchdog's business, not a bound on the build.
-        let has_clock = |s: &str| {
-            s.contains("tokio::time::timeout")
-                || s.contains("recv_timeout")
-                || s.contains("timeout_at(")
-                || s.contains(".timeout(")
-        };
         for name in [
             "async fn spawn_attempt(",
             "async fn spawn_with_guard(",

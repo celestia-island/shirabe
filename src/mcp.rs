@@ -1208,8 +1208,11 @@ mod tests {
         // handler takes state.since.elapsed() as its age, whatever else it takes.
         let handler = &code[code.find("async fn health(").expect("health")..];
         // Past the signature: a search from the start finds it and reads nothing.
-        let handler = match handler["async fn ".len()..].find("async fn ") {
-            Some(at) => &handler[..at + "async fn ".len()],
+        // Past the signature, up to the next function of either kind: a plain
+        // `fn` after the handler (boot_age_of's definition) was read as part
+        // of it, and satisfied the call-site check by its definition alone.
+        let handler = match handler["async fn ".len()..].find("fn ") {
+            Some(at) => &handler[..at],
             None => handler,
         };
         assert!(
@@ -1221,6 +1224,18 @@ mod tests {
         assert!(
             handler.contains("boot_age_of("),
             "the handler no longer asks how long the boot has been under way"
+        );
+        // ...and asks about the engine's own state, not a constant: a call with
+        // `false` keeps the function's tests green and the stuck arm unreachable.
+        let call = &handler[handler.find("boot_age_of(").expect("the call")..];
+        let call = &call[..call.find(')').expect("the call's end")];
+        assert!(
+            call.contains("under_way"),
+            "the call no longer passes the engine's state: {call}"
+        );
+        assert!(
+            !call.contains(", false,") && !call.contains(", true,"),
+            "the boot's state is a constant at the call: {call}"
         );
 
         assert_eq!(
