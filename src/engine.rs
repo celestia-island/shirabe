@@ -4356,6 +4356,16 @@ mod tests {
             "deadline",
             "elapsed",
             "duration_since",
+            "checked_add",
+            "checked_sub",
+            "as_secs",
+            "as_millis",
+            "as_micros",
+            "as_nanos",
+            "TimeDelta",
+            "Utc",
+            "Local",
+            "timestamp",
         ];
         // An alias counts: `use std::time::{Duration as Span, Instant as Tog}`
         // at the top of the file gave the body two names the list never saw
