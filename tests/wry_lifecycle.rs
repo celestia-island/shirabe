@@ -942,6 +942,85 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     assert_eq!(again["data"]["result"], json!(42), "{again}");
 }
 
+/// The restart path under the same burst. Round 40's seams lane found init (POST
+/// /browser/restart) answering "No browser available" over a refused profile — its
+/// handler re-read the shared slot after the spawn task returned — while every
+/// in-tree test drove restart alone. The task's outcome carries the reason now;
+/// this drives the interleaving, mixed with page calls as the seams lane did.
+///
+/// Honest limit: the restart holds the browser lock across its wait, and every
+/// clear of the slot takes that lock too, so the failed arm re-reads the slot
+/// with no clear able to land in between — a cut that answers from a second
+/// read stays green here (round 41 measured it, at zero and at a one-second  comment-gate-ok: about what this witness cannot see, not the engine
+/// budget). The seams lane reached the defect on the shipped image under a
+/// mixed init + evaluate burst at the default budget, 12 in 1,016; this
+/// witness drives that shape and protects the fix, but it is not the one
+/// that reddens the cut. The structural guarantee is that the task reads the  comment-gate-ok: about this witness's limit
+/// slot inside itself, right after the spawn, before it releases the lock.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the wry spawn path; run with xvfb-run"]
+async fn a_refused_restart_under_a_burst_is_named_by_every_answer() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(String, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(&self.0, value),
+                    None => std::env::remove_var(&self.0),
+                }
+            }
+        }
+    }
+    let _profile = Restore(
+        "SHIRABE_PROFILE_DIR".to_string(),
+        std::env::var_os("SHIRABE_PROFILE_DIR"),
+    );
+    let _wait = Restore(
+        "SHIRABE_BOOT_WAIT_SECS".to_string(),
+        std::env::var_os("SHIRABE_BOOT_WAIT_SECS"),
+    );
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe {
+        std::env::set_var("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner");
+        // A short but non-zero budget: at zero the restart's wait is over at once and
+        // the pending arm answers before the spawn task reports, so the failed
+        // arm — the one that re-read the slot — is never reached (round 41's  comment-gate-ok: why the first cut survived; measured, not the engine
+        // first cut survived for exactly that reason). One second lets most
+        // failures land inside the wait.
+        std::env::set_var("SHIRABE_BOOT_WAIT_SECS", "1");
+    }
+    let port = free_port();
+    serve(port).await;
+    let mut answered = 0usize;
+    let mut generic: Vec<String> = Vec::new();
+    for _round in 0..20 {
+        let mut calls = Vec::new();
+        for i in 0..50 {
+            calls.push(if i % 2 == 0 {
+                post(port, "/browser/restart", json!({}))
+            } else {
+                post(port, "/evaluate", json!({ "expression": "(() => 1)()" }))
+            });
+        }
+        for answer in futures::future::join_all(calls).await {
+            let text = answer.to_string();
+            answered += 1;
+            if text.contains("No browser available") {
+                generic.push(text);
+            }
+        }
+    }
+    assert!(
+        generic.is_empty(),
+        "{} of {answered} bursted answers said No browser available over a refused restart: {:?}",
+        generic.len(),
+        &generic[..generic.len().min(3)]
+    );
+}
 /// The same refusal under a burst, not in sequence. Round 39's seams lane and
 /// round 40's mutation lane both reached "No browser available" over a real
 /// profile refusal with concurrent calls — the reason was read from the shared

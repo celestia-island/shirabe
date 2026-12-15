@@ -3150,14 +3150,18 @@ async fn ensure_browser(state: &DebugState) -> Result<Arc<BrowserHandle>, String
     // MUT:still-starting-only-in-flight -- write "still starting" regardless
     // of whether a spawn is in flight, and /info reports a start that is not
     // happening over a real refusal.
-    let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;
-    // One write guard for the read, the fold and the store: between a separate
-    // read and write a concurrent spawn clears the slot, and the fold then sees
-    // None where a real refusal had been (round 40, full-diff lane: 66 in 1,000
-    // with the gap widened to 5 ms; 0 in 44,753 at its real width). The guard
-    // excludes the clear for the whole three steps.
+    // The flag and the slot are read under one write guard, and the flag is read
+    // inside it: read outside (round 41, mutation lane, 2 in 96,000 at the natural
+    // width), a spawn could raise the count and clear the slot between the flag
+    // load and the guard, and the fold then saw (false, None) and answered "No
+    // browser available" over a refusal. A spawn raises before it clears, and
+    // the clear takes this same lock, so inside the guard a false flag means no
+    // clear has landed; a true one means one has or is about to, and "still
+    // starting" is then the honest answer. The store keeps /info in step; the
+    // return keeps the caller off the shared slot (round 39).
     let reason = {
         let mut slot = state.spawn_error.write().await;
+        let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;
         let reason = exhausted_wait_reason(slot.as_deref(), in_flight);
         *slot = Some(reason.clone());
         reason
@@ -4807,9 +4811,25 @@ mod tests {
             let Some((lhs, _)) = code.split_once('=') else {
                 continue;
             };
-            let lhs = lhs.trim();
-            if lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !lhs.is_empty() {
-                bound.push(lhs.to_string());
+            // Every identifier on the left of the `=`: a bare name, a tuple
+            // pattern (`(leaked, _dummy) = (built, 0)`), a field. And every
+            // `&mut <name>` in the line (mem::replace's target). Round 41's
+            // mutation lane got all three past the first scan.
+            for w in lhs
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '&'))
+                .filter(|w| !w.is_empty() && *w != "mut")
+            {
+                bound.push(w.to_string());
+            }
+            if let Some(at) = code.find("&mut ") {
+                let rest = &code[at + 5..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    bound.push(name);
+                }
             }
         }
         assert!(
@@ -4830,6 +4850,37 @@ mod tests {
                     .any(|w| w == name),
                 "the lock binding `{name}` is named between the block and the wait: the guard is held across it: {after:?}"
             );
+        }
+        // ...and no MutexGuard is declared outside the block at all. The scan
+        // above sees a name used after the block; a guard assigned to an outer
+        // `let mut leaked;` and never named again still lives to the end of the
+        // function (round 41, mutation lane: three shapes, all green on the pin,
+        // one hung wry_live to its bound). A declaration whose type mentions the
+        // guard, or a bare `let mut <name>;` followed by an assignment inside the
+        // block, is refused wherever it sits.
+        let guard_decl = new_locked
+            .find("MutexGuard")
+            .is_some_and(|at| at < block_start);
+        assert!(
+            !guard_decl,
+            "new_locked declares a MutexGuard before the needs_build block: the guard can outlive it"
+        );
+        for line in new_locked[..block_start].lines() {
+            let t = line.trim_start();
+            let Some(rest) = t.strip_prefix("let mut ") else {
+                continue;
+            };
+            let Some(name) = rest.strip_suffix(';') else {
+                continue;
+            };
+            let name = name.trim();
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && bound.contains(&name.to_string())
+            {
+                panic!(
+                    "`let mut {name};` is declared before the block and assigned inside it: the guard escapes the block"
+                );
+            }
         }
     }
     #[test]
