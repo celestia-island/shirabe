@@ -4328,9 +4328,10 @@ mod tests {
         // tokens (tokio::time::timeout, recv_timeout, select!(, time::sleep(,
         // Instant::now() +) each met the next alias — a `select!` in brace
         // form, a `sleep` brought in by a `use`, an `Instant` under another
-        // name. Any identifier that can end a wait on a timer, however it is
-        // spelled or imported, is refused; the watchdog's own lines are the
-        // one allowance, listed by their text.
+        // name. Any identifier in CLOCK that can end a wait on a timer,
+        // however it is spelled or imported, is refused — within the limit
+        // stated above; the watchdog's own lines are the one allowance,
+        // listed by their text.
         fn idents(s: &str) -> Vec<&str> {
             let mut out = Vec::new();
             let mut start = None;

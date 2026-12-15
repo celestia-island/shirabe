@@ -503,9 +503,14 @@ impl WryDriver {
         on_main(move || {
             INSTANCES.with_borrow_mut(|instances| instances.clear());
             if let Some(Ok(handle)) = LOOP.get() {
-                // try_lock: a driver holding the flag is mid-build on this
-                // very thread, and blocking here would deadlock that build.
-                if let Ok(mut built) = handle.built.try_lock() {
+                // lock(), not try_lock(): new_locked used to hold this flag
+                // across the build wait, so a try_lock here was the only way
+                // not to deadlock it — and a collision left an empty map marked
+                // built (the round-37 state, then the round-38 nanosecond).
+                // The guard is released before the wait now; the only holder
+                // left is new_locked's brief read, so waiting is safe and the
+                // flag and the map always move together.
+                if let Ok(mut built) = handle.built.lock() {
                     *built = false;
                 }
             }
