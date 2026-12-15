@@ -3151,9 +3151,17 @@ async fn ensure_browser(state: &DebugState) -> Result<Arc<BrowserHandle>, String
     // of whether a spawn is in flight, and /info reports a start that is not
     // happening over a real refusal.
     let in_flight = state.spawns_in_progress.load(Ordering::Relaxed) > 0;
-    let last = state.spawn_error.read().await.clone();
-    let reason = exhausted_wait_reason(last.as_deref(), in_flight);
-    *state.spawn_error.write().await = Some(reason.clone());
+    // One write guard for the read, the fold and the store: between a separate
+    // read and write a concurrent spawn clears the slot, and the fold then sees
+    // None where a real refusal had been (round 40, full-diff lane: 66 in 1,000
+    // with the gap widened to 5 ms; 0 in 44,753 at its real width). The guard
+    // excludes the clear for the whole three steps.
+    let reason = {
+        let mut slot = state.spawn_error.write().await;
+        let reason = exhausted_wait_reason(slot.as_deref(), in_flight);
+        *slot = Some(reason.clone());
+        reason
+    };
     // The reason travels in the return value, not through the shared slot: a
     // concurrent spawn clears that slot (the `= None` where a new attempt
     // begins) between this write and the caller's read, and the
@@ -3173,16 +3181,6 @@ fn exhausted_wait_reason(last_failure: Option<&str>, spawn_in_flight: bool) -> S
             .map(str::to_string)
             .unwrap_or_else(|| "No browser available".to_string())
     }
-}
-
-/// The most recent spawn failure, or a generic message.
-async fn browser_error_text(state: &DebugState) -> String {
-    state
-        .spawn_error
-        .read()
-        .await
-        .clone()
-        .unwrap_or_else(|| "No browser available".to_string())
 }
 
 /// `503` response carrying the spawn failure (tab cap warnings included).
@@ -3267,7 +3265,12 @@ async fn browser_restart_handler(
     // profile, a missing backend — is still reported here, with its reason.
     // MUT:restart-bounded -- await the spawn in the request again and a
     // restart that lands in a boot ends at the caller's timeout.
-    let outcome = Arc::new(std::sync::Mutex::new(None::<bool>));
+    // The task reports Ok, or the failure's reason read once inside the task
+    // -- not through the shared spawn_error afterwards, which a concurrent
+    // spawn clears (the round-40 seams lane: init 12 in 1,016 under burst said
+    // "No browser available" over a refused profile; the evaluate path was
+    // fixed in 85c0e66 and this one was missed).
+    let outcome = Arc::new(std::sync::Mutex::new(None::<Result<(), String>>));
     let slot = Arc::clone(&outcome);
     let boot_state = state.clone();
     boot_state
@@ -3277,13 +3280,24 @@ async fn browser_restart_handler(
     tokio::spawn(async move {
         let _guard = guard;
         let handle = spawn_with_guard(&boot_state, req.r#override, spawn_count_guard).await;
-        let up = handle.is_some();
+        let result = if handle.is_some() {
+            Ok(())
+        } else {
+            // Read here, in the task, right after the spawn returned: nothing
+            // else can clear the slot between the failure and this read.
+            Err(boot_state
+                .spawn_error
+                .read()
+                .await
+                .clone()
+                .unwrap_or_else(|| "No browser available".to_string()))
+        };
         *boot_state.browser.write().await = handle;
-        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(up);
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
     });
     let deadline = tokio::time::Instant::now() + boot_wait();
     let spawned = loop {
-        if let Some(done) = *outcome.lock().unwrap_or_else(|p| p.into_inner()) {
+        if let Some(done) = outcome.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             break Some(done);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -3292,7 +3306,7 @@ async fn browser_restart_handler(
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     match spawned {
-        Some(true) => {
+        Some(Ok(())) => {
             let (cap, used, _) = lease::snapshot();
             let warning = if req.r#override && used > cap {
                 Some(format!(
@@ -3323,8 +3337,8 @@ async fn browser_restart_handler(
                 "tabs": tab_slots_json(),
             }))),
         ),
-        Some(false) => {
-            let msg = browser_error_text(&state).await;
+        Some(Err(reason)) => {
+            let msg = reason;
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 ResponseJson(ApiResponse::<serde_json::Value>::err(msg)),
@@ -4675,13 +4689,13 @@ mod tests {
             }
             &rest[open..end]
         };
-        // build_instance: the raise and the insert, in that order, same body.
+        // build_instance: the raise immediately before the insert, same body.
         let build = body("fn build_instance(");
         let raise = build.find("*built = true;").expect("the raise");
         let insert = build.find("instances.insert(").expect("the insert");
         assert!(
             raise < insert,
-            "the flag is raised after the insert: a close between them is the round-37 window"
+            "the flag is raised before the insert: a close between them is the round-37 window"
         );
         // ...with nothing fallible between them. Hoisting the raise above the
         // window and webview builders kept `raise < insert` true and left a
@@ -4760,6 +4774,63 @@ mod tests {
             !locks.is_empty() && locks.iter().all(|&i| i > block_start && i < block_end),
             "a lock of the flag lives outside the needs_build block: {locks:?} vs {block_start}..{block_end}"
         );
+        // ...and the binding that holds the guard does not outlive the block. A
+        // `let leaked;` declared before the block and assigned inside it
+        // (`leaked = built;`) keeps the guard alive past the wait while every
+        // check above still passes (round 40, full-diff lane: lib 63/63 green,
+        // display hung to its 240 s bound twice). Whatever the block binds the
+        // lock to is not named again between the block and the wait.
+        let block_src = &new_locked[block_start..block_end];
+        let mut bound: Vec<String> = Vec::new();
+        for line in block_src.lines() {
+            let t = line.trim_start();
+            let Some(rest) = t.strip_prefix("let ") else {
+                continue;
+            };
+            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+            let Some((name, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            if rhs.trim_start().starts_with("handle") {
+                bound.push(name.trim().to_string());
+            }
+        }
+        // ...and a binding assigned inside the block but declared outside it
+        // (`let leaked; … leaked = built;`) carries the guard out the same way:
+        // every assignment target in the block that is not a `let` is a name
+        // declared before it, and is held to the same rule.
+        for line in block_src.lines() {
+            let code = line.split_once("//").map_or(line, |(c, _)| c).trim_start();
+            if code.starts_with("let ") {
+                continue;
+            }
+            let Some((lhs, _)) = code.split_once('=') else {
+                continue;
+            };
+            let lhs = lhs.trim();
+            if lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !lhs.is_empty() {
+                bound.push(lhs.to_string());
+            }
+        }
+        assert!(
+            !bound.is_empty(),
+            "the needs_build block binds no lock: {block_src:?}"
+        );
+        // Code only: the comments between the block and the wait name `built`
+        // in prose ("an empty map marked built") and are not uses of it.
+        let after: String = new_locked[block_end..wait_at]
+            .lines()
+            .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for name in &bound {
+            assert!(
+                !after
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|w| w == name),
+                "the lock binding `{name}` is named between the block and the wait: the guard is held across it: {after:?}"
+            );
+        }
     }
     #[test]
     fn the_slot_probe_counts_its_pre_connect_samples() {
@@ -4829,8 +4900,9 @@ mod tests {
         // store keeps /info honest, the return keeps the caller's answer
         // off the shared slot (a concurrent spawn clears it between the two).
         assert!(
-            code.contains("let reason = exhausted_wait_reason(last.as_deref(), in_flight);")
-                && code.contains("Some(reason.clone())"),
+            code.contains("exhausted_wait_reason(slot.as_deref(), in_flight)")
+                && code.contains("*slot = Some(reason.clone());")
+                && code.contains("let mut slot = state.spawn_error.write().await;"),
             "the write no longer passes the flag it read"
         );
         // ...and the flag is bound exactly once in ensure_browser: a second

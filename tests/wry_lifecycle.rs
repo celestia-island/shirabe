@@ -942,6 +942,82 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     assert_eq!(again["data"]["result"], json!(42), "{again}");
 }
 
+/// The same refusal under a burst, not in sequence. Round 39's seams lane and
+/// round 40's mutation lane both reached "No browser available" over a real
+/// profile refusal with concurrent calls — the reason was read from the shared
+/// slot at one instant and answered from it at a later one, and a spawn in
+/// between cleared it — while every sequential test stayed green. The reads
+/// are one step now (a single write guard folds the slot and stores the
+/// answer); this is the witness that drives the interleaving.
+///
+/// MUT:reason-torn-read -- read `spawn_error` and `spawns_in_progress` apart,
+/// or answer from a second read of the slot, and one of these rounds answers
+/// "No browser available" where the profile was refused. Honest limit: the
+/// window at its natural width is about one in 38,000 calls (round 40 measured
+/// 2 in 76,800; with the gap widened to 5 ms, 66 in 1,000), so this witness
+/// catches the widened shape and protects the fix; it does not reliably
+/// redden the natural one. The structural guarantee is the single write guard.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the wry spawn path; run with xvfb-run"]
+async fn a_refused_profile_under_a_burst_is_named_by_every_answer() {
+    isolate_lease();
+    teardown_webview().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    struct Restore(String, Option<std::ffi::OsString>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the suite runs one test at a time.
+            unsafe {
+                match &self.1 {
+                    Some(value) => std::env::set_var(&self.0, value),
+                    None => std::env::remove_var(&self.0),
+                }
+            }
+        }
+    }
+    let _profile = Restore(
+        "SHIRABE_PROFILE_DIR".to_string(),
+        std::env::var_os("SHIRABE_PROFILE_DIR"),
+    );
+    let _wait = Restore(
+        "SHIRABE_BOOT_WAIT_SECS".to_string(),
+        std::env::var_os("SHIRABE_BOOT_WAIT_SECS"),
+    );
+    // SAFETY: set before this test's server starts; one test at a time.
+    unsafe {
+        std::env::set_var("SHIRABE_PROFILE_DIR", "/tmp:bogus:owner");
+        std::env::set_var("SHIRABE_BOOT_WAIT_SECS", "0");
+    }
+    let port = free_port();
+    serve(port).await;
+    let mut answered = 0usize;
+    let mut generic: Vec<String> = Vec::new();
+    for _round in 0..20 {
+        // Each round starts a fresh spawn behind the burst, so the clear and
+        // the answer land in the same window.
+        let mut calls = Vec::new();
+        for _ in 0..50 {
+            calls.push(post(
+                port,
+                "/evaluate",
+                json!({ "expression": "(() => 1)()" }),
+            ));
+        }
+        for answer in futures::future::join_all(calls).await {
+            let text = answer.to_string();
+            answered += 1;
+            if text.contains("No browser available") {
+                generic.push(text);
+            }
+        }
+    }
+    assert!(
+        generic.is_empty(),
+        "{} of {answered} bursted answers said No browser available over a refused profile: {:?}",
+        generic.len(),
+        &generic[..generic.len().min(3)]
+    );
+}
 /// Every page call that lands after the boot has failed for a reason names that
 /// reason — none of them leaves the engine saying a start is happening when
 /// nothing is. With no wait to spend, the exhausted arm of ensure_browser runs
