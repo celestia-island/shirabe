@@ -4293,6 +4293,15 @@ mod tests {
                 guard < spawn,
                 "a raise without its guard before the task: {raise} {guard} {spawn}"
             );
+            // ...and no await between the raise and the guard: that window is
+            // the leak (a caller that goes away in an await drops the future
+            // with the count still up). A guard made after the awaits passed
+            // the check above (a reviewer moved it and this stayed green).
+            assert!(
+                !rest[raise..raise + guard].contains(".await"),
+                "the guard is made across an await: {:?}",
+                &rest[raise..raise + guard]
+            );
             rest = &rest[raise + spawn..];
         }
     }
@@ -4318,7 +4327,23 @@ mod tests {
         );
         let code = include_str!("engine.rs");
         let attempt = &code[code.find("async fn spawn_attempt(").expect("spawn_attempt")..];
-        let attempt = &attempt[..attempt.find("async fn ").unwrap_or(attempt.len())];
+        // Past the signature's own `async fn `: a search from the start finds
+        // it and reads an empty slice, which contains nothing (a reviewer put
+        // the timeout back and this stayed green).
+        let past = attempt["async fn ".len()..]
+            .find("async fn ")
+            .map(|at| at + "async fn ".len());
+        let attempt = &attempt[..past.unwrap_or(attempt.len())];
+        // Comments name the clock that was removed; only code is read.
+        let attempt: String = attempt
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            attempt.contains("spawn_browser("),
+            "the slice is not spawn_attempt's body: {attempt:?}"
+        );
         assert!(
             !attempt.contains("timeout"),
             "spawn_attempt is bounded again: a cancelled attempt drops its lease"

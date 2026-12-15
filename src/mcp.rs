@@ -917,6 +917,7 @@ async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
             mcp,
             probe,
             since: std::time::Instant::now(),
+            starting_since: std::sync::Arc::new(std::sync::Mutex::new(None)),
             token: std::env::var("SHIRABE_MCP_TOKEN")
                 .ok()
                 .filter(|t| !t.is_empty()),
@@ -971,6 +972,11 @@ struct McpState {
     probe: Server,
     /// When the face came up, for the bound on "starting".
     since: std::time::Instant,
+    /// When the current boot was first seen under way, cleared when it ends.
+    /// No clock ends a build any more (a cancelled build dropped its tab
+    /// lease), so this is the one bound a hung build has: past it, /health
+    /// says so instead of "starting" for ever.
+    starting_since: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     token: Option<String>,
 }
 
@@ -979,6 +985,12 @@ struct McpState {
 /// face; if it has not answered after this, something is wrong, and
 /// "starting" would otherwise be the answer forever.
 const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long a boot may be under way before /health stops calling it
+/// starting. Builds measured on a loaded host run to half a minute, and a
+/// container cut to a fiftieth of a CPU took two and a half minutes; ten
+/// minutes is past any honest one, and past it the engine is stuck.
+const BOOT_STUCK_AFTER: Duration = Duration::from_secs(600);
 
 /// What /health answers, given what the probe sees and how long the face has
 /// been up. The handler is this and nothing else, so the age is the face's
@@ -991,9 +1003,10 @@ const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
 async fn health_response(
     engine: Option<(String, bool, bool)>,
     face_age: Duration,
+    boot_age: Option<Duration>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let (status, body) = health_answer(engine, face_age);
+    let (status, body) = health_answer(engine, face_age, boot_age);
     (status, axum::Json(body)).into_response()
 }
 
@@ -1014,6 +1027,7 @@ async fn health_response(
 fn health_answer(
     engine: Option<(String, bool, bool)>,
     face_age: Duration,
+    boot_age: Option<Duration>,
 ) -> (axum::http::StatusCode, Value) {
     use axum::http::StatusCode;
 
@@ -1037,6 +1051,15 @@ fn health_answer(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "status": "unavailable", "engine": "none", "connected": false }),
         ),
+        // A boot under way for longer than any honest one is not starting; it
+        // is stuck. No clock ends the build any more, so this is where a hung
+        // build is told apart from a slow one (a health check reads 503).
+        // MUT:boot-stuck -- drop this arm and a hung build reads starting
+        // for ever.
+        Some((label, _, true)) if boot_age.is_some_and(|age| age >= BOOT_STUCK_AFTER) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "stuck", "engine": label, "connected": false }),
+        ),
         Some((label, _, true)) => (
             StatusCode::OK,
             json!({ "status": "starting", "engine": label, "connected": false }),
@@ -1051,7 +1074,25 @@ fn health_answer(
 async fn health(
     axum::extract::State(state): axum::extract::State<McpState>,
 ) -> axum::response::Response {
-    health_response(state.probe.engine_state().await, state.since.elapsed()).await
+    let engine = state.probe.engine_state().await;
+    // The boot's own clock: noted when a boot is first seen under way and
+    // cleared when it is over, so a later boot starts its count again. The
+    // lock is let go before anything is awaited.
+    let under_way = matches!(engine, Some((_, _, true)));
+    let boot_age = {
+        let mut first_seen = state
+            .starting_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if under_way {
+            let since = *first_seen.get_or_insert_with(std::time::Instant::now);
+            Some(since.elapsed())
+        } else {
+            *first_seen = None;
+            None
+        }
+    };
+    health_response(engine, state.since.elapsed(), boot_age).await
 }
 
 async fn serve_mcp(
@@ -1130,11 +1171,12 @@ mod tests {
         use axum::http::StatusCode;
         use std::time::Duration;
 
-        let young = super::health_response(None, Duration::from_secs(1)).await;
+        let young = super::health_response(None, Duration::from_secs(1), None).await;
         assert_eq!(young.status(), StatusCode::OK, "{young:?}");
         let old = super::health_response(
             None,
             super::DEBUG_SERVER_START_BUDGET + Duration::from_secs(1),
+            None,
         )
         .await;
         assert_eq!(
@@ -1148,11 +1190,41 @@ mod tests {
             .rfind("\n#[cfg(test)]\nmod tests")
             .map(|at| at + 1)
             .expect("the test module")];
+        // The call passes the face's own age: the one health_response in the
+        // handler takes state.since.elapsed() as its age, whatever else it takes.
+        let handler = &code[code.find("async fn health(").expect("health")..];
+        // Past the signature: a search from the start finds it and reads nothing.
+        let handler = match handler["async fn ".len()..].find("async fn ") {
+            Some(at) => &handler[..at + "async fn ".len()],
+            None => handler,
+        };
+        assert!(
+            handler.contains("state.since.elapsed()"),
+            "the handler slice is not the handler: {handler:?}"
+        );
+        // ...and the boot's own clock: the handler notes when a boot is first seen
+        // under way and forgets it when the boot is over. Without the note a
+        // hung build reads starting for ever (no clock ends the build). MUT:boot-stuck-note
+        // -- return None from the note and a stuck boot is never told apart.
+        assert!(
+            handler.contains("get_or_insert_with(std::time::Instant::now)"),
+            "the handler no longer notes when the boot began"
+        );
+        assert!(
+            handler.contains("Some(since.elapsed())"),
+            "the handler no longer hands the boot's age over"
+        );
+        assert!(
+            handler.contains("*first_seen = None;"),
+            "the handler never forgets a finished boot"
+        );
         assert_eq!(
-            code.matches(
-                "health_response(state.probe.engine_state().await, state.since.elapsed())"
-            )
-            .count(),
+            handler.matches("health_response(").count(),
+            1,
+            "the handler calls health_response more than once"
+        );
+        assert_eq!(
+            handler.matches("state.since.elapsed()").count(),
             1,
             "the handler no longer passes the face's own age"
         );
@@ -1167,29 +1239,48 @@ mod tests {
         use axum::http::StatusCode;
         use std::time::Duration;
 
-        let (status, body) = super::health_answer(None, Duration::from_secs(1));
+        let (status, body) = super::health_answer(None, Duration::from_secs(1), None);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], json!("starting"));
 
-        let (status, body) = super::health_answer(None, super::DEBUG_SERVER_START_BUDGET);
+        let (status, body) = super::health_answer(None, super::DEBUG_SERVER_START_BUDGET, None);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], json!("unavailable"));
 
         let (status, body) =
-            super::health_answer(Some(("none".into(), false, false)), Duration::ZERO);
+            super::health_answer(Some(("none".into(), false, false)), Duration::ZERO, None);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["engine"], json!("none"));
 
         // Idle: down, not failed — healthy, and it says the browser is down.
         let (status, body) =
-            super::health_answer(Some(("wry".into(), false, false)), Duration::ZERO);
+            super::health_answer(Some(("wry".into(), false, false)), Duration::ZERO, None);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["connected"], json!(false));
 
         // Being brought up right now: healthy, and it says so — a smoke waits
         // for "ok" before its first page call.
         let (status, body) =
-            super::health_answer(Some(("wry".into(), false, true)), Duration::ZERO);
+            super::health_answer(Some(("wry".into(), false, true)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        // ...unless it has been under way for longer than any honest boot: no
+        // clock ends the build any more, so this is where a hung one is told
+        // apart. MUT:boot-stuck -- drop the arm and this reads starting for ever.
+        let (status, body) = super::health_answer(
+            Some(("wry".into(), false, true)),
+            Duration::ZERO,
+            Some(super::BOOT_STUCK_AFTER),
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("stuck"));
+        // And a young boot, however old the face: still starting.
+        let (status, body) = super::health_answer(
+            Some(("wry".into(), false, true)),
+            Duration::from_secs(3600),
+            Some(super::BOOT_STUCK_AFTER - Duration::from_secs(1)),
+        );
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], json!("starting"));
 
@@ -1197,12 +1288,12 @@ mod tests {
         // unavailable, or a health check would read healthy for the few
         // milliseconds of each attempt.
         let (status, body) =
-            super::health_answer(Some(("none".into(), false, true)), Duration::ZERO);
+            super::health_answer(Some(("none".into(), false, true)), Duration::ZERO, None);
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["status"], json!("unavailable"));
 
         let (status, body) =
-            super::health_answer(Some(("wry".into(), true, false)), Duration::ZERO);
+            super::health_answer(Some(("wry".into(), true, false)), Duration::ZERO, None);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["connected"], json!(true));
     }
