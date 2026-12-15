@@ -4366,25 +4366,42 @@ mod tests {
             "Utc",
             "Local",
             "timestamp",
+            "wait_timeout",
+            "wait_until",
+            "park_timeout",
+            "try_recv",
         ];
         // An alias counts: `use std::time::{Duration as Span, Instant as Tog}`
         // at the top of the file gave the body two names the list never saw
         // (a reviewer wrote it and every suite stayed green). Any name the
         // file imports a clock under is read as the clock.
+        // The names a `use` gives a clock. The prefix is dropped first: a blind
+        // split on commas left `use std::time::` attached to the first item, so
+        // `use std::time::Instant as Tog;` registered nothing (a reviewer wrote
+        // exactly that and every suite stayed green).
         let aliases = |code: &str| -> Vec<String> {
             let mut out = Vec::new();
             for line in code.lines() {
                 let t = line.trim();
-                if !t.starts_with("use ") {
+                let Some(rest) = t.strip_prefix("use ") else {
                     continue;
-                }
-                for part in t.split(',') {
-                    if let Some((from, to)) = part.split_once(" as ") {
-                        let from = from.trim();
-                        let to = to.trim().trim_end_matches(['}', ';']).trim();
-                        if CLOCK.contains(&from) {
-                            out.push(to.to_string());
-                        }
+                };
+                let rest = rest.trim_end_matches(';').trim();
+                // The items: what a brace group holds, or the whole path.
+                let items: Vec<&str> = match (rest.find('{'), rest.rfind('}')) {
+                    (Some(a), Some(b)) if a < b => rest[a + 1..b].split(',').collect(),
+                    _ => vec![rest],
+                };
+                for item in items {
+                    let Some((from, to)) = item.split_once(" as ") else {
+                        continue;
+                    };
+                    // The last path segment is the name: `std::time::Instant`
+                    // is the clock called `Instant`.
+                    let from = from.trim().rsplit(':').next().unwrap_or("").trim();
+                    let to = to.trim().trim_end_matches(['}', ';']).trim();
+                    if CLOCK.contains(&from) {
+                        out.push(to.to_string());
                     }
                 }
             }
@@ -4433,6 +4450,51 @@ mod tests {
                 .find(name)
                 .unwrap_or_else(|| panic!("{name} not found"));
             let rest = &code[at + name.len()..];
+            // Braces inside strings and comments are not the function's: a `}`
+            // in either hid a clock from the scan (a reviewer wrote both and
+            // every suite stayed green), so they are blanked out first — the
+            // same length, so the offsets still line up.
+            let mut blanked = String::with_capacity(rest.len());
+            let mut chars = rest.chars().peekable();
+            let mut in_line = false;
+            let mut in_str = false;
+            while let Some(ch) = chars.next() {
+                if in_line {
+                    if ch == '\n' {
+                        in_line = false;
+                        blanked.push(ch);
+                    } else {
+                        blanked.push(' ');
+                    }
+                    continue;
+                }
+                if in_str {
+                    if ch == '\\' {
+                        blanked.push(' ');
+                        if chars.next().is_some() {
+                            blanked.push(' ');
+                        }
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_str = false;
+                    }
+                    blanked.push(' ');
+                    continue;
+                }
+                if ch == '/' && chars.peek() == Some(&'/') {
+                    in_line = true;
+                    blanked.push(' ');
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = true;
+                    blanked.push(' ');
+                    continue;
+                }
+                blanked.push(ch);
+            }
+            let rest = blanked.as_str();
             let open = rest
                 .find('{')
                 .unwrap_or_else(|| panic!("{name} has no body"));
