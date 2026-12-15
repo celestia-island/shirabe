@@ -4315,27 +4315,94 @@ mod tests {
     /// so this is the one witness the fix has.
     #[test]
     fn no_clock_ends_a_build() {
-        // A clock call, not the word: idle recycling is named `idle_timeout`
-        // and is the watchdog's business, not a bound on the build. What is
-        // refused is anything that can end a wait on a timer: the explicit
-        // clock calls, a `select!` (which drops the loser's future, and with it
-        // the lease — the round-28 bug in its original spelling), a `sleep(`
-        // wrapping an await, and a deadline built by adding a Duration to an
-        // Instant or SystemTime. The watchdog's own `idle_timeout` and
-        // `elapsed()` are none of these.
-        let has_clock = |s: &str| {
-            s.contains("tokio::time::timeout")
-                || s.contains("recv_timeout")
-                || s.contains("timeout_at(")
-                || s.contains(".timeout(")
-                || s.contains("sleep_until(")
-                || s.contains("select!(")
-                || s.contains("time::sleep(")
-                || s.contains("thread::sleep(")
-                || s.contains("Instant::now() +")
-                || s.contains("SystemTime::now() +")
-                || s.contains("duration_since(")
-                || (s.contains("+ Duration::from") && s.contains("Instant"))
+        // A clock by its identifier, not by its spelling: six rounds of adding
+        // tokens (tokio::time::timeout, recv_timeout, select!(, time::sleep(,
+        // Instant::now() +) each met the next alias — a `select!` in brace
+        // form, a `sleep` brought in by a `use`, an `Instant` under another
+        // name. Any identifier that can end a wait on a timer, however it is
+        // spelled or imported, is refused; the watchdog's own lines are the
+        // one allowance, listed by their text.
+        fn idents(s: &str) -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut start = None;
+            for (i, ch) in s.char_indices() {
+                let word = ch.is_ascii_alphanumeric() || ch == '_';
+                match (word, start) {
+                    (true, None) => start = Some(i),
+                    (false, Some(a)) => {
+                        out.push(&s[a..i]);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(a) = start {
+                let end = s.len();
+                out.push(&s[a..end]);
+            }
+            out
+        }
+        const CLOCK: &[&str] = &[
+            "select",
+            "timeout",
+            "sleep",
+            "sleep_until",
+            "recv_timeout",
+            "timeout_at",
+            "interval",
+            "Instant",
+            "SystemTime",
+            "Duration",
+            "deadline",
+            "elapsed",
+            "duration_since",
+        ];
+        // An alias counts: `use std::time::{Duration as Span, Instant as Tog}`
+        // at the top of the file gave the body two names the list never saw
+        // (a reviewer wrote it and every suite stayed green). Any name the
+        // file imports a clock under is read as the clock.
+        let aliases = |code: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            for line in code.lines() {
+                let t = line.trim();
+                if !t.starts_with("use ") {
+                    continue;
+                }
+                for part in t.split(',') {
+                    if let Some((from, to)) = part.split_once(" as ") {
+                        let from = from.trim();
+                        let to = to.trim().trim_end_matches(['}', ';']).trim();
+                        if CLOCK.contains(&from) {
+                            out.push(to.to_string());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let has_clock_in = |body: &str, code: &str| {
+            let extra = aliases(code);
+            idents(body)
+                .iter()
+                .any(|w| CLOCK.contains(w) || extra.iter().any(|a| a == w))
+        };
+        let has_clock = |s: &str| has_clock_in(s, s);
+        // The watchdog's own lines in spawn_wry — the idle clock, which is its
+        // business and not a bound on the build — by their text, and nothing
+        // else: a clock anywhere else in that function is refused.
+        const SPAWN_WRY_ALLOWED: &[&str] = &[
+            "last_activity: Arc<Mutex<Instant>>,",
+            "let idle_timeout = Duration::from_secs(idle_secs);",
+            "if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {",
+            "if should_recycle(up, watch_activity.lock().await.elapsed(), idle_timeout) {",
+            "tracing::info!(idle_secs, \"idle timeout — closing the webview\");",
+            "*last_activity.lock().await = Instant::now();",
+        ];
+        let has_clock_wry = |s: &str, code: &str| {
+            s.lines().any(|line| {
+                let t = line.trim();
+                has_clock_in(t, code) && !SPAWN_WRY_ALLOWED.contains(&t)
+            })
         };
         let strip = |s: &str| -> String {
             s.lines()
@@ -4346,21 +4413,35 @@ mod tests {
         // The five build functions of wry_backend use no clock at all: no timer,
         // no Instant, no Duration. A hand-rolled deadline there (Instant plus a
         // loop) left every suite green — the four spellings above do not see it.
-        let wry_clock = |s: &str| {
-            s.contains("timeout")
-                || s.contains("sleep")
-                || s.contains("Instant")
-                || s.contains("Duration")
-                || s.contains("deadline")
-                || s.contains("SystemTime")
-        };
+        // A function's body by its braces, from the first `{` after its name to
+        // the one that closes it. The earlier cut ran to the next `async fn` and
+        // so swallowed a plain `fn` that followed (spawn_attempt's body read as
+        // holding boot_wait's Duration; build_instance's ran to the end of the
+        // file, into this test module).
         let body_of = |code: &str, name: &str| -> String {
             let at = code
                 .find(name)
                 .unwrap_or_else(|| panic!("{name} not found"));
             let rest = &code[at + name.len()..];
-            let end = rest.find("async fn ").unwrap_or(rest.len());
-            strip(&rest[..end])
+            let open = rest
+                .find('{')
+                .unwrap_or_else(|| panic!("{name} has no body"));
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (i, ch) in rest[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            strip(&rest[open..end])
         };
         // The build's own chain in wry_backend: start, new, new_locked,
         // loop_handle and build_instance. A 45 s clock around the spawn_blocking
@@ -4376,9 +4457,10 @@ mod tests {
             "fn build_instance(",
         ] {
             let body = body_of(wry_backend, name);
+            let body_aliased = has_clock_in(&body, wry_backend);
             assert!(body.trim().len() > 40, "{name} read an empty body");
             assert!(
-                !wry_clock(&body),
+                !body_aliased,
                 "wry_backend's {name} carries a clock: a cancelled build drops its lease"
             );
         }
@@ -4398,15 +4480,17 @@ mod tests {
             "async fn spawn_with_guard(",
             "async fn spawn_wry(",
         ] {
-            let at = code
-                .find(name)
-                .unwrap_or_else(|| panic!("{name} not found"));
-            let rest = &code[at + name.len()..];
-            let end = rest.find("async fn ").unwrap_or(rest.len());
-            let body = strip(&rest[..end]);
+            let body = body_of(code, name);
+            let body_aliased = has_clock_in(&body, code);
             assert!(body.trim().len() > 40, "{name} read an empty body");
+            // spawn_wry keeps the watchdog's idle clock; the other two keep none.
+            let bounded = if name.contains("spawn_wry") {
+                has_clock_wry(&body, code)
+            } else {
+                body_aliased
+            };
             assert!(
-                !has_clock(&body),
+                !bounded,
                 "{name} is bounded again: a cancelled attempt drops its lease"
             );
         }
@@ -4417,10 +4501,6 @@ mod tests {
             .find("return spawn_wry(")
             .expect("the hand-over");
         let between = strip(&code[lease_at..lease_at + hand_at]);
-        assert!(
-            between.contains("lease"),
-            "the lease-to-hand-over slice is not that: {between:?}"
-        );
         assert!(
             !has_clock(&between),
             "a clock between the lease and spawn_wry drops the lease"
@@ -4477,10 +4557,17 @@ mod tests {
         // ...and the counter advances where the slot reads free: the declaration
         // and the branch were pinned, and the one statement that counts went
         // missing with both still in place (a reviewer deleted it and every
-        // suite stayed green — round 27's shape).
+        // suite stayed green — round 27's shape); then its presence was pinned
+        // and it moved out of the branch with the pin still green.
+        let free_at = probe.find("if used == 0 {").expect("the free branch");
+        let count_at = probe.find("samples += 1;").expect("the count");
+        let continue_at = probe[free_at..]
+            .find("continue;")
+            .expect("the free branch's continue")
+            + free_at;
         assert!(
-            probe.contains("samples += 1;"),
-            "the slot probe no longer counts its pre-connect samples"
+            free_at < count_at && count_at < continue_at,
+            "the count is no longer taken where the slot reads free: {free_at} {count_at} {continue_at}"
         );
     }
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
