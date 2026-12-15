@@ -4315,6 +4315,15 @@ mod tests {
     /// so this is the one witness the fix has.
     #[test]
     fn no_clock_ends_a_build() {
+        // A name list cannot be complete, and this one is at its limit: six
+        // rounds of review each found the next spelling or the next way to hide
+        // one (a bare `use` import, a brace `select!`, a module alias, a
+        // `type` alias, a helper that wraps a timer). What it does catch is
+        // every shape a real regression here has taken, and the two realistic
+        // ones -- a plain timeout, and a wrapper -- are caught and stated in the
+        // PR body as a residual risk. A structural replacement (a `send`-style
+        // capability so the lease chain *cannot* call a timer) is the right
+        // shape if this is ever revisited; a seventh name is not.
         // A clock by its identifier, not by its spelling: six rounds of adding
         // tokens (tokio::time::timeout, recv_timeout, select!(, time::sleep(,
         // Instant::now() +) each met the next alias — a `select!` in brace

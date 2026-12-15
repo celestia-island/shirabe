@@ -262,18 +262,32 @@ impl WryDriver {
         // webview boot hung forever, and no suite said so until one was run.
         // start() comes here directly; new() is the door for everyone else.
         let handle = loop_handle()?;
-        let mut built = handle
-            .built
-            .lock()
-            .map_err(|_| "poisoned build lock".to_string())?;
-        if !*built {
+        // The guard is dropped before the build is asked for: build_instance
+        // sets the flag from the GTK thread while this one waits, and holding
+        // the lock across that wait made its try_lock fail -- the webview came
+        // up and the flag stayed false (two display tests redded on the tab
+        // slot). A mutex held across the very wait it answers cannot work.
+        let needs_build = {
+            let built = handle
+                .built
+                .lock()
+                .map_err(|_| "poisoned build lock".to_string())?;
+            !*built
+        };
+        if needs_build {
             let (built_tx, built_rx) = std_mpsc::channel::<Result<(), String>>();
             handle
                 .proxy
                 .send_event(Msg::Build(options, built_tx))
                 .map_err(|_| "the GTK thread is gone".to_string())?;
+            // The flag is set where the webview is inserted (build_instance),
+            // not here: set after the channel reply, a close() that landed
+            // between the insert and this line cleared the map and left the
+            // flag false until this line raised it — an empty map marked built,
+            // and the next driver skipped the build and waited 25 s for a reply
+            // (a reviewer bound it; two in-process servers, a µs window).
             match built_rx.recv() {
-                Ok(Ok(())) => *built = true,
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err("the webview never came up".to_string()),
             }
@@ -729,6 +743,13 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
         }
     }
 
+    // ...and the flag that says the loop has a webview is set in the same
+    // callback that inserts it, so a close() cannot see one without the other.
+    if let Some(Ok(handle)) = LOOP.get()
+        && let Ok(mut built) = handle.built.try_lock()
+    {
+        *built = true;
+    }
     INSTANCES.with_borrow_mut(|instances| {
         instances.insert(
             "primary".to_string(),
