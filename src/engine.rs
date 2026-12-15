@@ -4729,191 +4729,32 @@ mod tests {
             "close() tries the flag: a collision leaves an empty map marked built"
         );
         // And the guard is not held across the build wait in new_locked.
+        // The flag is read by a function, so the guard is that function's
+        // local and cannot be carried past the caller's wait at all: the three
+        // shapes round 42's full-diff lane wrote (a Vec push, a closure, a
+        // struct field) cannot be expressed, because there is no binding in
+        // new_locked to carry. No text pin can prove a negative about every
+        // spelling; this one pins the boundary that makes them all impossible.
         let new_locked = body("fn new_locked(");
-        let wait_at = new_locked.find("built_rx.recv()").expect("the wait");
-        // Every lock of the flag lives inside the `let needs_build = { … };`
-        // block, and that block closes before the wait. Taking the first `};`
-        // as the end was fooled by `let built = { …lock()… };` — the block
-        // closes first and the binding lives at fn scope across the wait, and
-        // the display suite then hangs to its 600 s timeout (round 39, full-diff
-        // lane, twice). So the block is read by its braces, and every `.lock()`
-        // in the function must be inside it.
-        let Some(block_start) = new_locked.find("let needs_build = {") else {
-            // No block at all: every lock is at fn scope and lives across the
-            // wait. Fail closed with the locks named.
-            let locks: Vec<usize> = new_locked
-                .match_indices(".lock()")
-                .map(|(i, _)| i)
-                .collect();
-            panic!(
-                "new_locked has no needs_build block: its {} lock(s) live at fn scope, across the build wait ({locks:?})",
-                locks.len()
-            );
-        };
-        let open = block_start + "let needs_build = ".len();
-        let mut depth = 0usize;
-        let mut block_end = new_locked.len();
-        for (i, ch) in new_locked[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        block_end = open + i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let flag_fn = body("fn flag_needs_build(");
         assert!(
-            block_end < wait_at,
-            "the needs_build block closes after the wait: the guard is held across it"
+            flag_fn.contains("handle") && flag_fn.contains(".lock()"),
+            "flag_needs_build no longer reads the flag under its lock"
         );
-        let locks: Vec<usize> = new_locked
-            .match_indices(".lock()")
-            .map(|(i, _)| i)
-            .collect();
         assert!(
-            !locks.is_empty() && locks.iter().all(|&i| i > block_start && i < block_end),
-            "a lock of the flag lives outside the needs_build block: {locks:?} vs {block_start}..{block_end}"
+            new_locked.contains("flag_needs_build(&handle)?"),
+            "new_locked does not read the flag through the function"
         );
-        // ...and the binding that holds the guard does not outlive the block. A
-        // `let leaked;` declared before the block and assigned inside it
-        // (`leaked = built;`) keeps the guard alive past the wait while every
-        // check above still passes (round 40, full-diff lane: lib 63/63 green,
-        // display hung to its 240 s bound twice). Whatever the block binds the
-        // lock to is not named again between the block and the wait.
-        let block_src = &new_locked[block_start..block_end];
-        let mut bound: Vec<String> = Vec::new();
-        for line in block_src.lines() {
-            let t = line.trim_start();
-            let Some(rest) = t.strip_prefix("let ") else {
-                continue;
-            };
-            let rest = rest.strip_prefix("mut ").unwrap_or(rest);
-            let Some((name, rhs)) = rest.split_once('=') else {
-                continue;
-            };
-            if rhs.trim_start().starts_with("handle") {
-                bound.push(name.trim().to_string());
-            }
-        }
-        // ...and a binding assigned inside the block but declared outside it
-        // (`let leaked; … leaked = built;`) carries the guard out the same way:
-        // every assignment target in the block that is not a `let` is a name
-        // declared before it, and is held to the same rule.
-        for line in block_src.lines() {
-            let code = line.split_once("//").map_or(line, |(c, _)| c).trim_start();
-            if code.starts_with("let ") {
-                continue;
-            }
-            let Some((lhs, _)) = code.split_once('=') else {
-                continue;
-            };
-            // Every identifier on the left of the `=`: a bare name, a tuple
-            // pattern (`(leaked, _dummy) = (built, 0)`), a field. And every
-            // `&mut <name>` in the line (mem::replace's target). Round 41's
-            // mutation lane got all three past the first scan.
-            for w in lhs
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '&'))
-                .filter(|w| !w.is_empty() && *w != "mut")
-            {
-                bound.push(w.to_string());
-            }
-            if let Some(at) = code.find("&mut ") {
-                let rest = &code[at + 5..];
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    bound.push(name);
-                }
-            }
-        }
-        assert!(
-            !bound.is_empty(),
-            "the needs_build block binds no lock: {block_src:?}"
-        );
-        // Code only: the comments between the block and the wait name `built`
-        // in prose ("an empty map marked built") and are not uses of it.
-        let after: String = new_locked[block_end..wait_at]
+        // ...and no lock of that mutex is taken in new_locked itself.
+        let new_locked_code: String = new_locked
             .lines()
             .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
             .collect::<Vec<_>>()
             .join("\n");
-        for name in &bound {
-            assert!(
-                !after
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|w| w == name),
-                "the lock binding `{name}` is named between the block and the wait: the guard is held across it: {after:?}"
-            );
-        }
-        // ...and no MutexGuard is declared outside the block at all. The scan
-        // above sees a name used after the block; a guard assigned to an outer
-        // `let mut leaked;` and never named again still lives to the end of the
-        // function (round 41, mutation lane: three shapes, all green on the pin,
-        // one hung wry_live to its bound). A declaration whose type mentions the
-        // guard, or a bare `let mut <name>;` followed by an assignment inside the
-        // block, is refused wherever it sits.
-        // The type need not be spelled out: a `Vec<MutexGuard<..>>` field, a Box,
-        // a closure that captures it (round 41, full-diff lane: `keep.push(built)`
-        // into a Vec, green with zero compiler warnings). So the rule is not about
-        // the type's name but about the block's value: nothing the block binds the
-        // lock to may leave it. Every name assigned in the block (the scan above) is
-        // checked; and a `let mut <name>;` before the block that the block assigns is
-        // refused whatever its type. A Vec push is an assignment to the Vec through
-        // a method call, so the method-call argument is read too.
-        for line in block_src.lines() {
-            let code = line.split_once("//").map_or(line, |(c, _)| c);
-            for marker in [
-                ".push(",
-                ".insert(",
-                ".replace(",
-                ".swap(",
-                ".extend(",
-                ".assign(",
-            ] {
-                if let Some(at) = code.find(marker) {
-                    let rest = &code[at + marker.len()..];
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if bound.contains(&name) {
-                        panic!(
-                            "the lock binding `{name}` is moved out of the block through {marker}: the guard escapes it"
-                        );
-                    }
-                }
-            }
-        }
-        let guard_decl = new_locked
-            .find("MutexGuard")
-            .is_some_and(|at| at < block_start);
         assert!(
-            !guard_decl,
-            "new_locked declares a MutexGuard before the needs_build block: the guard can outlive it"
+            !new_locked_code.contains(".built"),
+            "new_locked touches the build flag directly: it would hold the guard across its wait"
         );
-        for line in new_locked[..block_start].lines() {
-            let t = line.trim_start();
-            let Some(rest) = t.strip_prefix("let mut ") else {
-                continue;
-            };
-            let Some(name) = rest.strip_suffix(';') else {
-                continue;
-            };
-            let name = name.trim();
-            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && bound.contains(&name.to_string())
-            {
-                panic!(
-                    "`let mut {name};` is declared before the block and assigned inside it: the guard escapes the block"
-                );
-            }
-        }
     }
     #[test]
     fn the_slot_probe_counts_its_pre_connect_samples() {

@@ -267,13 +267,14 @@ impl WryDriver {
         // the lock across that wait made its try_lock fail -- the webview came
         // up and the flag stayed false (two display tests redded on the tab
         // slot). A mutex held across the very wait it answers cannot work.
-        let needs_build = {
-            let built = handle
-                .built
-                .lock()
-                .map_err(|_| "poisoned build lock".to_string())?;
-            !*built
-        };
+        // The flag is read by a function, not by a block: the guard is that
+        // function's local, so it is gone when the bool comes back, whatever
+        // the block does with it. A block could carry the guard out through a
+        // Vec, a closure, a struct field — round 42's full-diff lane wrote three
+        // such shapes, all compiling, one type-inferred — and no text pin can
+        // see them all. This one cannot be written: the guard has nowhere to go.
+        let needs_build = flag_needs_build(&handle)?;
+
         if needs_build {
             let (built_tx, built_rx) = std_mpsc::channel::<Result<(), String>>();
             handle
@@ -663,6 +664,18 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Whether the loop still needs a webview built, read under its flag's lock.
+///
+/// A function rather than a block on purpose: the guard is the local of this
+/// body, so it is dropped when the bool returns and cannot be carried past the
+/// caller's wait — not in a Vec, not in a closure, not in a struct field.
+fn flag_needs_build(handle: &Arc<LoopHandle>) -> Result<bool, String> {
+    let built = handle
+        .built
+        .lock()
+        .map_err(|_| "poisoned build lock".to_string())?;
+    Ok(!*built)
+}
 /// Build the window and webview. Runs inside the event-loop handler, which is
 /// the only place that can hand out the target a window needs.
 fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> Result<(), String> {
