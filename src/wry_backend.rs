@@ -78,7 +78,11 @@ const REPLY_CHANNEL: &str = "shirabe";
 const DEFAULT_EVAL_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_NAVIGATE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(90);
+// No build timeout. A timeout returned Err while the GTK thread kept
+// building, and the tab lease in spawn_wry went with the Err — a webview
+// then came up with no slot (measured at a 12 s bound: tabs_used 1 -> 0,
+// ~18 s of abandoned work). The blocking waits below end when the thread
+// answers or dies; a dead thread answers at once.
 
 /// How the driver is asked to come up.
 #[derive(Debug, Clone, Default)]
@@ -143,6 +147,11 @@ struct LoopHandle {
     _thread: std::thread::JoinHandle<()>,
 }
 
+/// The process-wide loop, set once. A failure is cached with the success: GTK
+/// initialises once per process, so a second thread is not an option, and a
+/// caller that retried would only get the same thread state again. What the
+/// cache costs is that the first failure is the process's answer for good —
+/// the error says so, rather than reading as a condition that might clear.
 static LOOP: std::sync::OnceLock<Result<Arc<LoopHandle>, String>> = std::sync::OnceLock::new();
 
 /// The singleton, created on first use.
@@ -171,10 +180,15 @@ fn loop_handle() -> Result<Arc<LoopHandle>, String> {
                 });
             })
             .map_err(|e| format!("gtk thread: {e}"))?;
-        let proxy = match ready_rx.recv_timeout(DEFAULT_BUILD_TIMEOUT) {
+        let proxy = match ready_rx.recv() {
             Ok(Ok(proxy)) => proxy,
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("the GTK thread never reported ready".to_string()),
+            Err(_) => {
+                return Err(
+                    "the GTK thread never reported ready; this process cannot bring up a webview, restart it"
+                        .to_string(),
+                )
+            }
         };
         Ok(Arc::new(LoopHandle {
             shared,
@@ -258,7 +272,7 @@ impl WryDriver {
                 .proxy
                 .send_event(Msg::Build(options, built_tx))
                 .map_err(|_| "the GTK thread is gone".to_string())?;
-            match built_rx.recv_timeout(DEFAULT_BUILD_TIMEOUT) {
+            match built_rx.recv() {
                 Ok(Ok(())) => *built = true,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err("the webview never came up".to_string()),

@@ -2907,11 +2907,12 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
         boot_state
             .spawns_in_progress
             .fetch_add(1, Ordering::Relaxed);
+        let spawn_count_guard = InFlight(Arc::clone(&boot_state.spawns_in_progress));
         tokio::spawn(async move {
             // Hold the same lock ensure_browser takes: a request that lands
             // during the boot must wait for it, not start a second browser.
             let _guard = boot_state.browser_lock.lock().await;
-            let handle = spawn_with_guard(&boot_state, false).await;
+            let handle = spawn_with_guard(&boot_state, false, spawn_count_guard).await;
             *boot_state.browser.write().await = handle;
         });
     }
@@ -2937,18 +2938,29 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
 /// did: a SHIRABE_PROFILE_DIR the policy refuses returned before the label was
 /// touched, and the MCP face's /health then called an engine that could
 /// never start a browser healthy, for good.
-async fn spawn_with_guard(state: &DebugState, tab_override: bool) -> Option<Arc<BrowserHandle>> {
-    struct InFlight<'a>(&'a AtomicU64);
-    impl Drop for InFlight<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Relaxed);
-        }
+/// Lowers the in-flight spawn count when dropped. Made where the count is
+/// raised and handed to the attempt, so the count comes back down on every
+/// path between the two: awaits stand between a raise and the task that owns
+/// the spawn, and a caller that went away in them dropped the future with the
+/// count still up (measured: /engine said starting for the life of the
+/// process, and every real failure behind it answered still starting).
+struct InFlight(Arc<AtomicU64>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
-    // The count is already up: the caller raised it before spawning, so the
-    // window between clearing a failure and the first poll of the task does
-    // not read as "no browser at all" (a reviewer saw 1 answer in 500 say
-    // exactly that at a zero boot budget). This guard only lowers it.
-    let _in_flight = InFlight(&state.spawns_in_progress);
+}
+
+/// One spawn attempt under the engine-label discipline. The count is the
+/// caller's to raise; the guard that lowers it is made at the raise and handed
+/// in here, so a call site that forgets it does not compile.
+async fn spawn_with_guard(
+    state: &DebugState,
+    tab_override: bool,
+    in_flight: InFlight,
+) -> Option<Arc<BrowserHandle>> {
+    let _in_flight = in_flight;
     let spawned = spawn_attempt(state, tab_override).await;
     state.set_engine_label(if spawned.is_some() {
         active_backend_label()
@@ -3097,12 +3109,16 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                     // 288; before the raise was moved over the clear, 492 of
                     // 500 in that one).
                     state.spawns_in_progress.fetch_add(1, Ordering::Relaxed);
+                    // Made here, not in the task: two awaits stand between the
+                    // raise and the task, and a caller that went away in them
+                    // dropped the future with the count still up.
+                    let spawn_count_guard = InFlight(Arc::clone(&state.spawns_in_progress));
                     state.browser.write().await.take();
                     *state.spawn_error.write().await = None;
                     let boot_state = state.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
-                        let handle = spawn_with_guard(&boot_state, false).await;
+                        let handle = spawn_with_guard(&boot_state, false, spawn_count_guard).await;
                         *boot_state.browser.write().await = handle;
                     });
                     spawn_started = true;
@@ -3250,9 +3266,10 @@ async fn browser_restart_handler(
     boot_state
         .spawns_in_progress
         .fetch_add(1, Ordering::Relaxed);
+    let spawn_count_guard = InFlight(Arc::clone(&boot_state.spawns_in_progress));
     tokio::spawn(async move {
         let _guard = guard;
-        let handle = spawn_with_guard(&boot_state, req.r#override).await;
+        let handle = spawn_with_guard(&boot_state, req.r#override, spawn_count_guard).await;
         let up = handle.is_some();
         *boot_state.browser.write().await = handle;
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(up);
@@ -4211,6 +4228,101 @@ mod tests {
         assert_eq!(backend_label_for(Backend::Firefox), "firefox");
         assert_eq!(backend_label_for(Backend::Servo), "servo");
         assert_eq!(backend_label_for(Backend::Auto), "chromium");
+    }
+
+    /// The count comes back down when the raiser goes away before the spawn
+    /// task is started: the guard is made at the raise, and it lowers the
+    /// count wherever it is dropped. MUT:in-flight-leak -- make the guard
+    /// inside the spawned task instead, and a caller dropped before the task
+    /// leaks the count for the life of the process (every later failure then
+    /// reads as still starting). The first half is the behaviour; the second
+    /// pins where every guard is made, in the source.
+    #[test]
+    fn the_in_flight_count_does_not_leak_when_the_raiser_goes_away() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let count = Arc::new(AtomicU64::new(0));
+        count.fetch_add(1, Ordering::Relaxed);
+        {
+            let _guard = super::InFlight(Arc::clone(&count));
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "the count stayed up after the guard was dropped"
+        );
+        // ...and at every raise, not only the one in ensure_browser: a guard
+        // made in two of the three tasks left the third counting for good
+        // (measured: a failed boot's `starting` never came down, and two
+        // display tests redded). Each raise is followed by its guard, before
+        // the task that hands it to the attempt.
+        let code = include_str!("engine.rs");
+        let mut plain = String::new();
+        let mut rest = code;
+        while let Some(at) = rest.find("//") {
+            plain.push_str(&rest[..at]);
+            let end = rest[at..].find('\n').unwrap_or(rest.len() - at);
+            rest = &rest[at + end..];
+        }
+        plain.push_str(rest);
+        // Only the engine's own code: this test's string literals name the
+        // same spellings and would count as raises.
+        let plain = &plain[..plain.find("mod tests {").expect("the tests")];
+        let raises = plain.matches(".fetch_add(1, Ordering::Relaxed);").count();
+        assert_eq!(raises, 3, "one raise per spawn site: {raises}");
+        let guards = plain.matches("let spawn_count_guard = InFlight(").count();
+        assert_eq!(guards, raises, "every raise makes its guard");
+        let handed = plain.matches(", spawn_count_guard)").count();
+        assert_eq!(
+            handed, raises,
+            "every attempt is handed the guard its raise made"
+        );
+        let mut rest = plain;
+        for _ in 0..raises {
+            let raise = rest
+                .find(".fetch_add(1, Ordering::Relaxed);")
+                .expect("the raise");
+            let guard = rest[raise..]
+                .find("let spawn_count_guard = InFlight(")
+                .expect("the guard");
+            let spawn = rest[raise..]
+                .find("tokio::spawn(async move {")
+                .expect("the spawn");
+            assert!(
+                guard < spawn,
+                "a raise without its guard before the task: {raise} {guard} {spawn}"
+            );
+            rest = &rest[raise + spawn..];
+        }
+    }
+
+    /// No clock ends a build. A timeout here returned Err while the GTK thread
+    /// kept building, and the tab lease in spawn_wry went with the Err: a
+    /// webview came up with no slot, and the waiting call got a 503 about a
+    /// bound instead of still starting (rounds 26-29). The blocking waits in
+    /// wry_backend end when the thread answers or dies. MUT:build-timeout --
+    /// put a `recv_timeout` (or a `timeout(` around the attempt) back, and
+    /// this fails: the suite's own boots are too quick to reach any bound,
+    /// so this is the one witness the fix has.
+    #[test]
+    fn no_clock_ends_a_build() {
+        let wry_backend = include_str!("wry_backend.rs");
+        assert!(
+            !wry_backend.contains("recv_timeout"),
+            "the webview build waits on a clock again"
+        );
+        assert!(
+            !wry_backend.contains("DEFAULT_BUILD_TIMEOUT"),
+            "a build timeout constant is back"
+        );
+        let code = include_str!("engine.rs");
+        let attempt = &code[code.find("async fn spawn_attempt(").expect("spawn_attempt")..];
+        let attempt = &attempt[..attempt.find("async fn ").unwrap_or(attempt.len())];
+        assert!(
+            !attempt.contains("timeout"),
+            "spawn_attempt is bounded again: a cancelled attempt drops its lease"
+        );
     }
 
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
