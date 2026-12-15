@@ -1097,6 +1097,16 @@ async fn the_starting_flag_rises_while_a_boot_is_under_way() {
         saw_starting,
         "the boot was never reported starting on /engine"
     );
+    // ...and it comes down again. The first half is one-directional: a flag
+    // hardwired to true rose and never had to fall (a reviewer wrote it and  comment-gate-ok: about this witness being one-directional, not the engine
+    // the named witness stayed green; other tests caught it, this one did not).
+    wait_connected(port).await;
+    let settled = get(port, "/engine").await;
+    assert_eq!(
+        settled["data"]["starting"],
+        json!(false),
+        "the flag is still up with the browser connected: {settled}"
+    );
 }
 
 /// The accept half of the profile policy: a derived value is resolved per

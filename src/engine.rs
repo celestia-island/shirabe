@@ -4316,13 +4316,26 @@ mod tests {
     #[test]
     fn no_clock_ends_a_build() {
         // A clock call, not the word: idle recycling is named `idle_timeout`
-        // and is the watchdog's business, not a bound on the build.
+        // and is the watchdog's business, not a bound on the build. What is
+        // refused is anything that can end a wait on a timer: the explicit
+        // clock calls, a `select!` (which drops the loser's future, and with it
+        // the lease — the round-28 bug in its original spelling), a `sleep(`
+        // wrapping an await, and a deadline built by adding a Duration to an
+        // Instant or SystemTime. The watchdog's own `idle_timeout` and
+        // `elapsed()` are none of these.
         let has_clock = |s: &str| {
             s.contains("tokio::time::timeout")
                 || s.contains("recv_timeout")
                 || s.contains("timeout_at(")
                 || s.contains(".timeout(")
                 || s.contains("sleep_until(")
+                || s.contains("select!(")
+                || s.contains("time::sleep(")
+                || s.contains("thread::sleep(")
+                || s.contains("Instant::now() +")
+                || s.contains("SystemTime::now() +")
+                || s.contains("duration_since(")
+                || (s.contains("+ Duration::from") && s.contains("Instant"))
         };
         let strip = |s: &str| -> String {
             s.lines()
