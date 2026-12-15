@@ -4325,29 +4325,83 @@ mod tests {
             !wry_backend.contains("DEFAULT_BUILD_TIMEOUT"),
             "a build timeout constant is back"
         );
+        // Every function on the chain that holds the tab lease on the wry
+        // path, code only, read past its own signature (a search from the
+        // start finds the signature and reads nothing — a reviewer put the
+        // bound back and the witness stayed green). A clock on any one of
+        // them cancels the future and drops the lease while the build goes
+        // on. spawn_browser is read only from the lease to the hand-over to
+        // spawn_wry: its Chromium choreography keeps its own short clocks.
         let code = include_str!("engine.rs");
-        let attempt = &code[code.find("async fn spawn_attempt(").expect("spawn_attempt")..];
-        // Past the signature's own `async fn `: a search from the start finds
-        // it and reads an empty slice, which contains nothing (a reviewer put
-        // the timeout back and this stayed green).
-        let past = attempt["async fn ".len()..]
-            .find("async fn ")
-            .map(|at| at + "async fn ".len());
-        let attempt = &attempt[..past.unwrap_or(attempt.len())];
-        // Comments name the clock that was removed; only code is read.
-        let attempt: String = attempt
-            .lines()
-            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Only the engine's own code: this test's string literals name the
+        // same spellings and would be read as the thing they describe.
+        let code = &code[..code.find("mod tests {").expect("the tests")];
+        let strip = |s: &str| -> String {
+            s.lines()
+                .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // A clock call, not the word: idle recycling is named `idle_timeout`
+        // and is the watchdog's business, not a bound on the build.
+        let has_clock = |s: &str| {
+            s.contains("tokio::time::timeout")
+                || s.contains("recv_timeout")
+                || s.contains("timeout_at(")
+                || s.contains(".timeout(")
+        };
+        for name in [
+            "async fn spawn_attempt(",
+            "async fn spawn_with_guard(",
+            "async fn spawn_wry(",
+        ] {
+            let at = code
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &code[at + name.len()..];
+            let end = rest.find("async fn ").unwrap_or(rest.len());
+            let body = strip(&rest[..end]);
+            assert!(body.trim().len() > 40, "{name} read an empty body");
+            assert!(
+                !has_clock(&body),
+                "{name} is bounded again: a cancelled attempt drops its lease"
+            );
+        }
+        let lease_at = code
+            .find("let lease = TabLease::acquire(")
+            .expect("the lease");
+        let hand_at = code[lease_at..]
+            .find("return spawn_wry(")
+            .expect("the hand-over");
+        let between = strip(&code[lease_at..lease_at + hand_at]);
         assert!(
-            attempt.contains("spawn_browser("),
-            "the slice is not spawn_attempt's body: {attempt:?}"
+            between.contains("lease"),
+            "the lease-to-hand-over slice is not that: {between:?}"
         );
         assert!(
-            !attempt.contains("timeout"),
-            "spawn_attempt is bounded again: a cancelled attempt drops its lease"
+            !has_clock(&between),
+            "a clock between the lease and spawn_wry drops the lease"
         );
+        // ...and the three tasks that call it: a clock around the call, in
+        // the task the raise started, is the same lease drop one line out
+        // (a reviewer wrapped the await at the call and every suite stayed
+        // green). Each task body, from its tokio::spawn to its close.
+        let mut rest = code;
+        let mut tasks = 0;
+        while let Some(at) = rest.find("spawn_with_guard(&") {
+            let open = rest[..at]
+                .rfind("tokio::spawn(async move {")
+                .expect("the task");
+            let close = rest[at..].find("});").expect("the task's close") + at;
+            let task = strip(&rest[open..close]);
+            tasks += 1;
+            assert!(
+                !has_clock(&task),
+                "a clock in the task that calls spawn_with_guard drops the lease: {task}"
+            );
+            rest = &rest[close..];
+        }
+        assert_eq!(tasks, 3, "one task per raise: {tasks}");
     }
 
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or

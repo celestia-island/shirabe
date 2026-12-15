@@ -230,10 +230,12 @@ face is stateless by design — one JSON answer per POST, no session, no event
 stream — because its caller sends independent requests and keeps no session.
 Set `SHIRABE_MCP_TOKEN` to require `Authorization: Bearer <token>` on `/mcp`.
 `GET /health` stays public, and says what became of the browser: 503 once an
-attempt to start it has failed, 200 otherwise, with `connected` telling an
-engine that is up from one that is idle (recycled, and rebuilt by the next
-call). So a health check neither calls a dead engine healthy nor wakes an
-idle one. The Host check stays on:
+attempt to start it has failed, and 503 `stuck` while an attempt has been under
+way for ten minutes (no clock ends a build, so this is where a hung one is told
+from a slow one); 200 otherwise, with `status` `starting` while a boot is under
+way and `connected` telling an engine that is up from one that is idle
+(recycled, and rebuilt by the next call). So a health check neither calls a
+dead or stuck engine healthy nor wakes an idle one. The Host check stays on:
 loopback and the bound address are admitted, and `SHIRABE_MCP_ALLOWED_HOSTS`
 (comma-separated) admits further names. A tool reports a refused action as an
 error naming what the backend cannot do; it never reports an action that did

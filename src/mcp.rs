@@ -1084,15 +1084,29 @@ async fn health(
             .starting_since
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if under_way {
-            let since = *first_seen.get_or_insert_with(std::time::Instant::now);
-            Some(since.elapsed())
-        } else {
-            *first_seen = None;
-            None
-        }
+        boot_age_of(&mut first_seen, under_way, std::time::Instant::now())
     };
     health_response(engine, state.since.elapsed(), boot_age).await
+}
+
+/// How long the current boot has been under way, by the face's own note:
+/// noted when a boot is first seen under way, forgotten when it is over, so a
+/// later boot starts its count again. No clock ends a build any more, so
+/// this is the one bound a hung build has. MUT:boot-stuck-note -- invert the
+/// condition or return None, and a stuck boot is never told apart (pinned by
+/// behaviour below, not by spelling).
+fn boot_age_of(
+    first_seen: &mut Option<std::time::Instant>,
+    under_way: bool,
+    now: std::time::Instant,
+) -> Option<Duration> {
+    if under_way {
+        let since = *first_seen.get_or_insert(now);
+        Some(now.duration_since(since))
+    } else {
+        *first_seen = None;
+        None
+    }
 }
 
 async fn serve_mcp(
@@ -1202,22 +1216,13 @@ mod tests {
             handler.contains("state.since.elapsed()"),
             "the handler slice is not the handler: {handler:?}"
         );
-        // ...and the boot's own clock: the handler notes when a boot is first seen
-        // under way and forgets it when the boot is over. Without the note a
-        // hung build reads starting for ever (no clock ends the build). MUT:boot-stuck-note
-        // -- return None from the note and a stuck boot is never told apart.
+        // ...and the boot's own clock: the handler asks boot_age_of, which is
+        // pinned by behaviour in its own test (not by its spelling).
         assert!(
-            handler.contains("get_or_insert_with(std::time::Instant::now)"),
-            "the handler no longer notes when the boot began"
+            handler.contains("boot_age_of("),
+            "the handler no longer asks how long the boot has been under way"
         );
-        assert!(
-            handler.contains("Some(since.elapsed())"),
-            "the handler no longer hands the boot's age over"
-        );
-        assert!(
-            handler.contains("*first_seen = None;"),
-            "the handler never forgets a finished boot"
-        );
+
         assert_eq!(
             handler.matches("health_response(").count(),
             1,
@@ -1227,6 +1232,42 @@ mod tests {
             handler.matches("state.since.elapsed()").count(),
             1,
             "the handler no longer passes the face's own age"
+        );
+    }
+
+    /// The boot's own clock, by behaviour: a boot first seen under way is
+    /// noted and its age read from that note; a boot that is over is
+    /// forgotten, so the next one starts its count again. No clock ends a
+    /// build, so without this a hung one reads starting for ever.
+    /// MUT:boot-stuck-note -- invert the condition, return None, or never
+    /// forget a finished boot, and one of these fails.
+    #[test]
+    fn the_boots_age_is_noted_and_forgotten_by_behaviour() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut note = None;
+        // Nothing under way: nothing noted, nothing forgotten that was not there.
+        assert_eq!(super::boot_age_of(&mut note, false, t0), None);
+        // A boot under way: noted at its first sighting, age zero then.
+        assert_eq!(
+            super::boot_age_of(&mut note, true, t0),
+            Some(Duration::ZERO)
+        );
+        // Still under way later: the age is read from the first sighting.
+        let later = t0 + Duration::from_secs(600);
+        assert_eq!(
+            super::boot_age_of(&mut note, true, later),
+            Some(Duration::from_secs(600))
+        );
+        // Over: forgotten.
+        assert_eq!(super::boot_age_of(&mut note, false, later), None);
+        assert!(note.is_none(), "a finished boot was not forgotten");
+        // A second boot starts its count again, not at the first boot's age.
+        let t2 = later + Duration::from_secs(700);
+        assert_eq!(
+            super::boot_age_of(&mut note, true, t2),
+            Some(Duration::ZERO),
+            "the second boot was aged from the first"
         );
     }
 
