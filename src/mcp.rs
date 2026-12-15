@@ -1078,13 +1078,19 @@ async fn health(
     // The boot's own clock: noted when a boot is first seen under way and
     // cleared when it is over, so a later boot starts its count again. The
     // lock is let go before anything is awaited.
-    let under_way = matches!(engine, Some((_, _, true)));
+    // The boot's own condition, read off the engine's own state at the call:
+    // a name bound to a constant would pass a pin on the name (a reviewer
+    // set under_way = false and kept every suite green).
     let boot_age = {
         let mut first_seen = state
             .starting_since
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        boot_age_of(&mut first_seen, under_way, std::time::Instant::now())
+        boot_age_of(
+            &mut first_seen,
+            matches!(engine, Some((_, _, true))),
+            std::time::Instant::now(),
+        )
     };
     health_response(engine, state.since.elapsed(), boot_age).await
 }
@@ -1225,17 +1231,18 @@ mod tests {
             handler.contains("boot_age_of("),
             "the handler no longer asks how long the boot has been under way"
         );
-        // ...and asks about the engine's own state, not a constant: a call with
-        // `false` keeps the function's tests green and the stuck arm unreachable.
-        let call = &handler[handler.find("boot_age_of(").expect("the call")..];
-        let call = &call[..call.find(')').expect("the call's end")];
+        // ...and asks about the engine's own state, read off the probe at the call:
+        // a name bound to a constant passed a pin on the name (a reviewer set
+        // under_way = false and kept every suite green), so the pin is the
+        // expression the call hands over.
+        let call_at = handler.find("boot_age_of(").expect("the call");
+        let state_at = handler
+            .find("matches!(engine, Some((_, _, true)))")
+            .expect("the engine's own state at the call");
         assert!(
-            call.contains("under_way"),
-            "the call no longer passes the engine's state: {call}"
-        );
-        assert!(
-            !call.contains(", false,") && !call.contains(", true,"),
-            "the boot's state is a constant at the call: {call}"
+            state_at > call_at,
+            "the call no longer passes the engine's own state: {:?}",
+            &handler[call_at..(call_at + 160).min(handler.len())]
         );
 
         assert_eq!(

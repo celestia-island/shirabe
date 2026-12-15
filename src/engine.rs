@@ -1738,7 +1738,6 @@ enum PageDriver {
 
 impl PageDriver {
     /// Raw protocol call. On the wry backend this is the CDP facade.
-    #[allow(dead_code)]
     async fn command(&self, method: &str, params: Value) -> Result<Value, String> {
         match self {
             PageDriver::Cdp(client) => client.command(method, params).await,
@@ -1748,7 +1747,6 @@ impl PageDriver {
     }
 
     /// Run a script and return its JSON value.
-    #[allow(dead_code)]
     async fn evaluate(&self, expression: &str) -> Result<Value, String> {
         match self {
             PageDriver::Cdp(client) => client.evaluate(expression).await,
@@ -3101,7 +3099,8 @@ async fn ensure_browser(state: &DebugState) -> Option<Arc<BrowserHandle>> {
                     }
                     // Dead or missing: drop the stale handle (releases its tab
                     // slot) and spawn a replacement under the lease.
-                    // The count is up before anything else in this arm: a
+                    // The count is up before the stale handle is dropped (the
+                    // connected_browser read above it is the last await before): a
                     // call that lands after the stale handle is dropped but
                     // before the raise reads no browser, no failure and no
                     // spawn in flight, and answers "No browser available"
@@ -4331,6 +4330,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        // The five build functions of wry_backend use no clock at all: no timer,
+        // no Instant, no Duration. A hand-rolled deadline there (Instant plus a
+        // loop) left every suite green — the four spellings above do not see it.
+        let wry_clock = |s: &str| {
+            s.contains("timeout")
+                || s.contains("sleep")
+                || s.contains("Instant")
+                || s.contains("Duration")
+                || s.contains("deadline")
+        };
         let body_of = |code: &str, name: &str| -> String {
             let at = code
                 .find(name)
@@ -4355,8 +4364,8 @@ mod tests {
             let body = body_of(wry_backend, name);
             assert!(body.trim().len() > 40, "{name} read an empty body");
             assert!(
-                !has_clock(&body),
-                "wry_backend's {name} is bounded again: a cancelled build drops its lease"
+                !wry_clock(&body),
+                "wry_backend's {name} carries a clock: a cancelled build drops its lease"
             );
         }
         // Every function on the chain that holds the tab lease on the wry
@@ -4509,7 +4518,7 @@ mod tests {
         // stale handle is dropped, the record is cleared, and only then is
         // the spawn started. With the clear gone, the branch below it read a
         // previous refusal into a spawn still in flight and answered 503 with
-        // it (a reviewer deleted the line and all twelve lifecycle tests
+        // it (a reviewer deleted the line and all fourteen lifecycle tests
         // stayed green). MUT:spawn-error-cleared -- drop or move the clear,
         // and the next assertion fails.
         let ensure = &code[code
