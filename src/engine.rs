@@ -4433,6 +4433,25 @@ mod tests {
         assert_eq!(tasks, 3, "one task per raise: {tasks}");
     }
 
+    /// The slot probe's pre-connect sample count is the witness for a lease
+    /// taken only once the browser is up; reverting it to the old skip let the
+    /// regression through with /info reporting tabs_used 0 until connected (a
+    /// reviewer did both and every suite stayed green). Pinned in the source
+    /// where the witness lives, because a test cannot catch its own revert.
+    /// MUT:slot-samples -- put the old `break if taken { lowest } else {
+    /// usize::MAX }` back and this fails.
+    #[test]
+    fn the_slot_probe_counts_its_pre_connect_samples() {
+        let probe = include_str!("../tests/wry_lifecycle.rs");
+        assert!(
+            probe.contains("} else if samples >= 3 {"),
+            "the slot probe no longer counts its pre-connect samples"
+        );
+        assert!(
+            probe.contains("let mut samples = 0usize;"),
+            "the slot probe lost its sample counter"
+        );
+    }
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
     /// an unconditional "still starting", and the last two assertions fail.
     #[test]
