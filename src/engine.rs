@@ -4658,6 +4658,16 @@ mod tests {
             raise < insert,
             "the flag is raised after the insert: a close between them is the round-37 window"
         );
+        // ...with nothing fallible between them. Hoisting the raise above the
+        // window and webview builders kept `raise < insert` true and left a
+        // failed build marked built (round 39, full-diff lane: lib 63/63 green,
+        // lifecycle 14/14 green). The raise must be the last thing before the
+        // insert, so no `?` and no `return Err` may sit between the two.
+        let between = &build[raise..insert];
+        assert!(
+            !between.contains('?') && !between.contains("return Err"),
+            "a fallible step sits between the raise and the insert: {between:?}"
+        );
         // close(): the clear and the drop, same body, and a lock rather than a try.
         let close = body("async fn close(&self)");
         let clear = close.find("instances.clear()").expect("the clear");
@@ -4678,13 +4688,52 @@ mod tests {
         // And the guard is not held across the build wait in new_locked.
         let new_locked = body("fn new_locked(");
         let wait_at = new_locked.find("built_rx.recv()").expect("the wait");
-        // The guard lives in its own block, closed before the wait. No block
-        // (a bare `let built = …lock()`), or one closed after the wait, is the
-        // held-across shape; both fail closed here.
-        let guard_end = new_locked.find("};");
+        // Every lock of the flag lives inside the `let needs_build = { … };`
+        // block, and that block closes before the wait. Taking the first `};`
+        // as the end was fooled by `let built = { …lock()… };` — the block
+        // closes first and the binding lives at fn scope across the wait, and
+        // the display suite then hangs to its 600 s timeout (round 39, full-diff
+        // lane, twice). So the block is read by its braces, and every `.lock()`
+        // in the function must be inside it.
+        let Some(block_start) = new_locked.find("let needs_build = {") else {
+            // No block at all: every lock is at fn scope and lives across the
+            // wait. Fail closed with the locks named.
+            let locks: Vec<usize> = new_locked
+                .match_indices(".lock()")
+                .map(|(i, _)| i)
+                .collect();
+            panic!(
+                "new_locked has no needs_build block: its {} lock(s) live at fn scope, across the build wait ({locks:?})",
+                locks.len()
+            );
+        };
+        let open = block_start + "let needs_build = ".len();
+        let mut depth = 0usize;
+        let mut block_end = new_locked.len();
+        for (i, ch) in new_locked[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        block_end = open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
         assert!(
-            guard_end.is_some_and(|end| end < wait_at),
-            "the guard is held across the build wait: build_instance's lock would deadlock"
+            block_end < wait_at,
+            "the needs_build block closes after the wait: the guard is held across it"
+        );
+        let locks: Vec<usize> = new_locked
+            .match_indices(".lock()")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !locks.is_empty() && locks.iter().all(|&i| i > block_start && i < block_end),
+            "a lock of the flag lives outside the needs_build block: {locks:?} vs {block_start}..{block_end}"
         );
     }
     #[test]
