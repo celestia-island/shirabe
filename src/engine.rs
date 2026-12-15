@@ -4829,6 +4829,29 @@ mod tests {
                 && code.contains("let mut slot = state.spawn_error.write().await;"),
             "the write no longer passes the flag it read"
         );
+        // ...and the flag is loaded under that guard, not before it. The three
+        // strings above can all be present with the load moved back above the
+        // guard (round 42, mutation lane: lib 63/63 green, every display suite
+        // green). Position is what makes the read and the fold one step, so the
+        // position is what this reads.
+        {
+            let ensure = &code[code
+                .find("async fn ensure_browser(")
+                .expect("ensure_browser")..];
+            let guard_at = ensure
+                .find("let mut slot = state.spawn_error.write().await;")
+                .expect("the guard");
+            let load_at = ensure
+                .find("spawns_in_progress.load(Ordering::Relaxed)")
+                .expect("the flag load");
+            let fold_at = ensure
+                .find("exhausted_wait_reason(slot.as_deref()")
+                .expect("the fold");
+            assert!(
+                guard_at < load_at && load_at < fold_at,
+                "the flag is not read under the guard: guard {guard_at}, load {load_at}, fold {fold_at}"
+            );
+        }
         // ...and the flag is bound exactly once in ensure_browser: a second
         // `let in_flight = true;` after the pinned line shadowed it while the
         // text still read right (a reviewer did that; the behavioural pin
