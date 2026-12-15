@@ -1236,13 +1236,53 @@ mod tests {
         // under_way = false and kept every suite green), so the pin is the
         // expression the call hands over.
         let call_at = handler.find("boot_age_of(").expect("the call");
-        let state_at = handler
-            .find("matches!(engine, Some((_, _, true)))")
-            .expect("the engine's own state at the call");
-        assert!(
-            state_at > call_at,
-            "the call no longer passes the engine's own state: {:?}",
-            &handler[call_at..(call_at + 160).min(handler.len())]
+        // The call's own text, cut at its matching paren, and the second
+        // argument read out: a constant in the slot with the expression left
+        // as dead text after it passed the presence check (a reviewer wrote it
+        // that way).
+        let mut depth = 0usize;
+        let mut end = handler.len();
+        for (i, ch) in handler[call_at..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = call_at + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call = &handler[call_at..=end];
+        let args = &call["boot_age_of(".len()..call.len() - 1];
+        let mut depth = 0usize;
+        let mut commas = 0usize;
+        let mut second = String::new();
+        for ch in args.chars() {
+            match ch {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    if commas == 1 {
+                        second.push(ch);
+                    }
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if commas == 1 {
+                        second.push(ch);
+                    }
+                }
+                ',' if depth == 0 => commas += 1,
+                _ if commas == 1 => second.push(ch),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            second.trim(),
+            "matches!(engine, Some((_, _, true)))",
+            "the call no longer passes the engine's own state: {call}"
         );
 
         assert_eq!(

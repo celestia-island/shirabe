@@ -4339,6 +4339,7 @@ mod tests {
                 || s.contains("Instant")
                 || s.contains("Duration")
                 || s.contains("deadline")
+                || s.contains("SystemTime")
         };
         let body_of = |code: &str, name: &str| -> String {
             let at = code
@@ -4450,6 +4451,23 @@ mod tests {
         assert!(
             probe.contains("let mut samples = 0usize;"),
             "the slot probe lost its sample counter"
+        );
+        // ...and the branch's own body: the branch was pinned by two strings, so
+        // a branch that answered with usize::MAX still passed (a reviewer wrote
+        // it that way).
+        assert!(
+            probe.contains(
+                "} else if samples >= 3 {\n                    0\n                } else {"
+            ),
+            "the slot probe branch no longer answers 0 (usize::MAX is the old skip)"
+        );
+        // ...and the counter advances where the slot reads free: the declaration
+        // and the branch were pinned, and the one statement that counts went
+        // missing with both still in place (a reviewer deleted it and every
+        // suite stayed green — round 27's shape).
+        assert!(
+            probe.contains("samples += 1;"),
+            "the slot probe no longer counts its pre-connect samples"
         );
     }
     /// MUT:still-starting-only-in-flight -- the inverse of the condition, or
