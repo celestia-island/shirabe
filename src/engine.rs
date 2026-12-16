@@ -4737,6 +4737,14 @@ mod tests {
         // spelling; this one pins the boundary that makes them all impossible.
         let new_locked = body("fn new_locked(");
         let flag_fn = body("fn flag_needs_build(");
+        // ...and the guard is dropped, not leaked: mem::forget(built) inside the
+        // function holds the mutex for good and deadlocks build_instance's
+        // try_lock, with the boundary pin green (round 45, mutation lane).
+        assert!(
+            !flag_fn.contains("forget"),
+            "flag_needs_build can leak the guard: a leaked lock hangs the build"
+        );
+
         assert!(
             flag_fn.contains("handle") && flag_fn.contains(".lock()"),
             "flag_needs_build no longer reads the flag under its lock"
@@ -4756,6 +4764,30 @@ mod tests {
         // guard alive without the spelling `.built` (round 44, full-diff lane). No
         // lock taken in new_locked means no guard can be held across its wait,
         // whatever it is called.
+        // ...and the file touches .built in exactly three places: close()'s drop, the
+        // function's read and build_instance's raise. A module-level helper, a UFCS
+        // `Mutex::lock(&handle.built)`, or a guard escaped through a sink all add
+        // another — the boundary pin reads one body, so the file is read too
+        // (round 45, full-diff lane: three shapes past it, one indirection out).
+        let flag_sites: Vec<&str> = code
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains(".built"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            flag_sites.len(),
+            3,
+            "wry_backend.rs touches .built in {} places, not the three allowed: {flag_sites:?}",
+            flag_sites.len()
+        );
+        assert!(
+            flag_sites.iter().all(|l| {
+                let l = *l;
+                l == ".built" || l.contains(".lock()")
+            }),
+            "a .built line is not one of the three known shapes: {flag_sites:?}"
+        );
         assert!(
             !new_locked_code.contains(".lock()"),
             "new_locked takes a lock: a guard held here would live across its wait: {new_locked_code:?}"
