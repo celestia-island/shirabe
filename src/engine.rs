@@ -4751,9 +4751,14 @@ mod tests {
             .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
             .collect::<Vec<_>>()
             .join("\n");
+        // Not the flag's name but any lock at all: a helper that reads the flag
+        // through another path, or a destructured `(built, _)` binding, keeps the
+        // guard alive without the spelling `.built` (round 44, full-diff lane). No
+        // lock taken in new_locked means no guard can be held across its wait,
+        // whatever it is called.
         assert!(
-            !new_locked_code.contains(".built"),
-            "new_locked touches the build flag directly: it would hold the guard across its wait"
+            !new_locked_code.contains(".lock()"),
+            "new_locked takes a lock: a guard held here would live across its wait: {new_locked_code:?}"
         );
     }
     #[test]
