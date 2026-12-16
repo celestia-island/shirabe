@@ -262,17 +262,13 @@ impl WryDriver {
         // webview boot hung forever, and no suite said so until one was run.
         // start() comes here directly; new() is the door for everyone else.
         let handle = loop_handle()?;
-        // The guard is dropped before the build is asked for: build_instance
-        // sets the flag from the GTK thread while this one waits, and holding
-        // the lock across that wait made its try_lock fail -- the webview came
-        // up and the flag stayed false (two display tests redded on the tab
-        // slot). A mutex held across the very wait it answers cannot work.
-        // The flag is read by a function, not by a block: the guard is that
-        // function's local, so it is gone when the bool comes back, whatever
-        // the block does with it. A block could carry the guard out through a
-        // Vec, a closure, a struct field — round 42's full-diff lane wrote three
-        // such shapes, all compiling, one type-inferred — and no text pin can
-        // see them all. This one cannot be written: the guard has nowhere to go.
+        // The flag is an atomic, read through flag_needs_build: build_instance
+        // stores true in the GTK callback that inserts the webview while this
+        // thread waits, close() stores false in the callback that clears the
+        // map, and the read is one Acquire load. There is no guard to hold
+        // across that wait or to carry out of the function that takes it —
+        // the mutex this replaced could be held six ways (rounds 45-47), and
+        // an atomic cannot be held at all.
         let needs_build = flag_needs_build(&handle);
 
         if needs_build {
@@ -504,13 +500,10 @@ impl WryDriver {
         on_main(move || {
             INSTANCES.with_borrow_mut(|instances| instances.clear());
             if let Some(Ok(handle)) = LOOP.get() {
-                // lock(), not try_lock(): new_locked used to hold this flag
-                // across the build wait, so a try_lock here was the only way
-                // not to deadlock it — and a collision left an empty map marked
-                // built (the round-37 state, then the round-38 nanosecond).
-                // The guard is released before the wait now; the only holder
-                // left is new_locked's brief read, so waiting is safe and the
-                // flag and the map always move together.
+                // The map and the flag move in this one callback; nothing
+                // else in the file takes a lock on the flag, so there is no
+                // collision to lose (the round-37 state, then the round-38
+                // nanosecond, were both a lock that could be contended).
                 handle.built.store(false, Ordering::Release);
             }
             let _ = done_tx.send(());
@@ -843,7 +836,9 @@ mod tests {
     // MUT:script-error-reply -- drop the catch arm and a throwing script
     // would hang instead of answering.
     // MUT:catch-arm -- keep the arm but empty it, and the assertion on what
-    // the arm answers fails.
+    // the arm answers fails. MUT:script-catch-keyword -- turn the outer
+    // `catch` into `finally` and the reply is never posted; the pin reads the
+    // LAST catch, so the inner JSON round-trip's catch cannot stand in for it.
     #[test]
     fn wrapper_reports_errors_instead_of_hanging() {
         let wrapped = wrap_script(1, "throw new Error('boom')");
@@ -856,6 +851,22 @@ mod tests {
         assert!(
             after.contains("ok: false"),
             "the outer catch must answer the caller: {after}"
+        );
+        // ...and it is the arm that answers, not a later text: the reply line
+        // follows the catch header, with nothing between them but the call.
+        // `rfind` alone found the inner JSON round-trip's `catch (e)` when
+        // the outer one became `finally` (a reviewer wrote it; the lib pin
+        // stayed green and only the display suite redded).
+        let arm = wrapped
+            .strip_prefix(&wrapped[..catch_at + "} catch (e) {".len()])
+            .expect("the arm");
+        let first_line = arm
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .expect("the reply");
+        assert!(
+            first_line.trim_start().starts_with("__reply({"),
+            "the outer catch does not answer first: {first_line:?}"
         );
     }
 

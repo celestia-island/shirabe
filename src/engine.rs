@@ -4568,6 +4568,28 @@ mod tests {
             }
             strip(&rest[open..end])
         };
+        // A clock reached through a helper is still a clock on the chain. The
+        // five build functions may call only what this file defines with no
+        // clock of its own: a module-level `fn wait_built(rx) { rx.recv_timeout(..) }`
+        // passed every spelling check above because the build functions
+        // themselves named no clock (a reviewer wrote it and the witness stayed
+        // green). So the scan is transitive: every `name(` the body calls that
+        // is a `fn name` in wry_backend is read too, and refused if IT carries
+        // a clock. The closure is a bound: a helper that calls a helper is read
+        // one level deep per call site, which covers the shapes seen.
+        let transitive = |body: &str, code: &str| -> bool {
+            for ident in idents(body) {
+                let Some(def) = code.find(&format!("fn {ident}(")) else {
+                    continue;
+                };
+                let helper = body_of(code, &format!("fn {ident}("));
+                let _ = def;
+                if has_clock_in(&helper, code) {
+                    return true;
+                }
+            }
+            false
+        };
         // The build's own chain in wry_backend: start, new, new_locked,
         // loop_handle and build_instance. A 45 s clock around the spawn_blocking
         // inside start left every suite green — the witness read two spellings,
@@ -4587,6 +4609,10 @@ mod tests {
             assert!(
                 !body_aliased,
                 "wry_backend's {name} carries a clock: a cancelled build drops its lease"
+            );
+            assert!(
+                !transitive(&body, wry_backend),
+                "wry_backend's {name} reaches a clock through a helper: a cancelled build drops its lease"
             );
         }
         // Every function on the chain that holds the tab lease on the wry
@@ -4652,13 +4678,12 @@ mod tests {
         assert_eq!(tasks, 3, "one task per raise: {tasks}");
     }
 
-    /// The slot probe's pre-connect sample count is the witness for a lease
-    /// taken only once the browser is up; reverting it to the old skip let the
-    /// regression through with /info reporting tabs_used 0 until connected (a
-    /// reviewer did both and every suite stayed green). Pinned in the source
-    /// where the witness lives, because a test cannot catch its own revert.
-    /// MUT:slot-samples -- put the old `break if taken { lowest } else {
-    /// usize::MAX }` back and this fails.
+    /// MUT:built-flag-one-callback -- move the map clear or the flag drop out
+    /// of close()'s single on_main callback and this fails: two callbacks are
+    /// the round-37 window (an empty map still marked built).
+    /// MUT:new-locked-reaches-build-lock -- take the build lock again inside
+    /// new_locked (it is held by the caller) and this fails: that is a
+    /// permanent deadlock on a non-reentrant mutex.
     /// The build flag is an atomic, not a mutex: there is no guard to hold, leak
     /// or carry across the caller's wait. Six rounds of text pins over a mutex
     /// each met the next spelling (a helper returning the guard, a destructure,
@@ -4732,6 +4757,41 @@ mod tests {
             clear < drop,
             "the flag is dropped before the map is cleared"
         );
+        // ...in ONE GTK-thread callback: split into two on_main calls, the map
+        // is empty while the flag still says built, and a new_locked landing
+        // between them skips the build (round 37). Slice the callback body
+        // from its opening brace to its close and require both inside it, and
+        // that close() schedules exactly one callback.
+        let callback_at = close.find("on_main(move || {").expect("the callback");
+        // Brace-matched INSIDE close()'s own body (the whole file's first
+        // on_main belongs to another function).
+        let rest = &close[callback_at + "on_main(move || {".len()..];
+        let mut depth = 1usize;
+        let mut end = rest.len();
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let callback = &rest[..end];
+        assert_eq!(
+            close.matches("on_main(").count(),
+            1,
+            "close() schedules more than one GTK callback: {close}"
+        );
+        assert!(
+            callback.contains("instances.clear()")
+                && callback.contains(".built.store(false, Ordering::Release)"),
+            "the map clear and the flag drop are not in close()'s one callback: {callback}"
+        );
         // ...and new_locked reads it through the function, without a lock of
         // any kind: there is nothing left to hold across the wait.
         let new_locked = body("fn new_locked(");
@@ -4748,7 +4808,35 @@ mod tests {
             !new_locked_code.contains(".lock()"),
             "new_locked takes a lock: a guard held here would live across its wait: {new_locked_code:?}"
         );
+        // ...and it does not reach a lock by another name: `.lock()` is a
+        // spelling, `build_lock()` is the lock (a reviewer added
+        // `let _again = build_lock();` here, the pin stayed green and the
+        // display suite froze for good). Only the one function on the chain
+        // may be called; any other lock-taking name is refused.
+        assert!(
+            !new_locked_code.contains("build_lock("),
+            "new_locked takes the build lock again: the caller holds it: {new_locked_code:?}"
+        );
+        // The identifiers new_locked names, by the same word rule the clock
+        // witness uses (alphanumeric or underscore), so a lock reached under a
+        // `std::sync::Mutex::lock(` path is seen as `lock` too.
+        let words = new_locked_code
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty());
+        for ident in words {
+            assert!(
+                ident != "lock" && ident != "try_lock" && ident != "read" && ident != "write",
+                "new_locked reaches a lock by name {ident:?}: {new_locked_code:?}"
+            );
+        }
     }
+    /// The slot probe's pre-connect sample count is the witness for a lease
+    /// taken only once the browser is up; reverting it to the old skip let the
+    /// regression through with /info reporting tabs_used 0 until connected (a
+    /// reviewer did both and every suite stayed green). Pinned in the source
+    /// where the witness lives, because a test cannot catch its own revert.
+    /// MUT:slot-samples -- put the old `break if taken { lowest } else {
+    /// usize::MAX }` back and this fails.
     #[test]
     fn the_slot_probe_counts_its_pre_connect_samples() {
         let probe = include_str!("../tests/wry_lifecycle.rs");
