@@ -963,11 +963,11 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
 /// budget). The seams lane reached the defect on the shipped image under a
 /// mixed init + evaluate burst at the default budget, 12 in 1,016; this
 /// witness drives that shape and protects the fix, but it is not the one
-/// that reddens the cut — and the cut is not a defect shape: a handler that  comment-gate-ok: about this witness's limit
-/// re-reads the slot after the task returns reads the same profile refusal
-/// the task read, because nothing can clear the slot while the restart holds
-/// the lock (round 44 measured it green, and that green is the honest answer).  comment-gate-ok: about what this witness cannot see, not the engine
-/// The structural guarantee is that the task reads the
+/// that reddens the cut. The cut is a real defect shape — the task's guard drops when it  comment-gate-ok: about what this witness cannot reach, not the engine
+/// returns, so the lock is free by the handler's read, and round 40 measured it at  comment-gate-ok: about what this witness cannot see, not the engine
+/// 12 in 1,016 on the shipped image — but it needs an evaluate to land in that
+/// gap, and here every evaluate waits on the browser lock the restart holds
+/// until its task returns. The shipped image reaches it; this witness does not.  comment-gate-ok: the measured gap, stated as this witness's limit
 /// slot inside itself, right after the spawn, before it releases the lock.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs the wry spawn path; run with xvfb-run"]
