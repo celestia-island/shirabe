@@ -4805,7 +4805,7 @@ mod tests {
         assert!(
             !words(code)
                 .iter()
-                .any(|w| w == "forget" || w == "ManuallyDrop"),
+                .any(|w| w == "forget" || w == "ManuallyDrop" || w == "leak" || w == "Box"),
             "wry_backend.rs spells forget or ManuallyDrop: a leaked guard hangs the build"
         );
         assert!(
