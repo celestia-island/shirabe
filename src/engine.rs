@@ -4788,6 +4788,26 @@ mod tests {
             }),
             "a .built line is not one of the three known shapes: {flag_sites:?}"
         );
+        // ...and no identifier `built` in new_locked at all: a destructuring
+        // `let LoopHandle { built, .. } = &*handle;` takes the guard without
+        // spelling `.built` or `.lock()` (round 46, full-diff lane).
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        assert!(
+            !words(&new_locked_code).iter().any(|w| w == "built"),
+            "new_locked names the flag: a destructure holds the guard across its wait"
+        );
+        // ...and nothing leaks it: no forget (spelled or imported), no ManuallyDrop.
+        assert!(
+            !words(code)
+                .iter()
+                .any(|w| w == "forget" || w == "ManuallyDrop"),
+            "wry_backend.rs spells forget or ManuallyDrop: a leaked guard hangs the build"
+        );
         assert!(
             !new_locked_code.contains(".lock()"),
             "new_locked takes a lock: a guard held here would live across its wait: {new_locked_code:?}"

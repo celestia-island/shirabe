@@ -956,19 +956,12 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
 /// in-tree test drove restart alone. The task's outcome carries the reason now;
 /// this drives the interleaving, mixed with page calls as the seams lane did.
 ///
-/// Honest limit: the restart holds the browser lock across its wait, and every
-/// clear of the slot takes that lock too, so the failed arm re-reads the slot
-/// with no clear able to land in between — a cut that answers from a second
-/// read stays green here (round 41 measured it, at zero and at a one-second  comment-gate-ok: about what this witness cannot reach, not the engine
-/// budget). The seams lane reached the defect on the shipped image under a
-/// mixed init + evaluate burst at the default budget, 12 in 1,016; this
-/// witness drives that shape and protects the fix, but it is not the one
-/// that reddens the cut. The cut is a real defect shape — the task's guard drops  comment-gate-ok: about what this witness cannot reach, not the engine
-/// when it returns, so the lock is free by the handler's read, and round 40
-/// measured it at 12 in 1,016 on the shipped image — but it needs an evaluate  comment-gate-ok: about what this witness cannot reach, not the engine
-/// to land in that gap, and here every evaluate waits on the browser lock the
-/// restart holds until its task returns. The shipped image reaches it; this
-/// witness does not. The structural guarantee is that the task reads the slot  comment-gate-ok: about what this witness cannot reach, not the engine
+/// Honest limit: the task's guard drops when it returns, so the lock is free by the
+/// handler's read and an evaluate can clear the slot in that gap — the cut that
+/// answers from a second read is a real defect shape, and round 40 measured it at  comment-gate-ok: about what this witness cannot reach, not the engine
+/// 12 in 1,016 on the shipped image. This witness cannot reach it: every evaluate
+/// here waits on the browser lock the restart holds until its task returns, so none
+/// lands in the gap. What protects the fix is structural: the task reads the slot
 /// inside itself, right after the spawn, before it releases the lock.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "runs the wry spawn path; run with xvfb-run"]
