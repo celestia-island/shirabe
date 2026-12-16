@@ -53,7 +53,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     time::Duration,
@@ -143,7 +143,7 @@ pub struct WryDriver {
 struct LoopHandle {
     shared: Arc<Shared>,
     proxy: EventLoopProxy<Msg>,
-    built: Mutex<bool>,
+    built: AtomicBool,
     _thread: std::thread::JoinHandle<()>,
 }
 
@@ -193,7 +193,7 @@ fn loop_handle() -> Result<Arc<LoopHandle>, String> {
         Ok(Arc::new(LoopHandle {
             shared,
             proxy,
-            built: Mutex::new(false),
+            built: AtomicBool::new(false),
             _thread: thread,
         }))
     })
@@ -273,7 +273,7 @@ impl WryDriver {
         // Vec, a closure, a struct field — round 42's full-diff lane wrote three
         // such shapes, all compiling, one type-inferred — and no text pin can
         // see them all. This one cannot be written: the guard has nowhere to go.
-        let needs_build = flag_needs_build(&handle)?;
+        let needs_build = flag_needs_build(&handle);
 
         if needs_build {
             let (built_tx, built_rx) = std_mpsc::channel::<Result<(), String>>();
@@ -511,9 +511,7 @@ impl WryDriver {
                 // The guard is released before the wait now; the only holder
                 // left is new_locked's brief read, so waiting is safe and the
                 // flag and the map always move together.
-                if let Ok(mut built) = handle.built.lock() {
-                    *built = false;
-                }
+                handle.built.store(false, Ordering::Release);
             }
             let _ = done_tx.send(());
         });
@@ -664,17 +662,11 @@ fn base64_encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Whether the loop still needs a webview built, read under its flag's lock.
-///
-/// A function rather than a block on purpose: the guard is the local of this
-/// body, so it is dropped when the bool returns and cannot be carried past the
-/// caller's wait — not in a Vec, not in a closure, not in a struct field.
-fn flag_needs_build(handle: &Arc<LoopHandle>) -> Result<bool, String> {
-    let built = handle
-        .built
-        .lock()
-        .map_err(|_| "poisoned build lock".to_string())?;
-    Ok(!*built)
+/// Whether the loop still needs a webview built. The flag is an atomic, so
+/// there is no guard to hold, leak, or carry across the caller's wait at all —
+/// what six rounds of text pins over a mutex could never prove.
+fn flag_needs_build(handle: &Arc<LoopHandle>) -> bool {
+    !handle.built.load(Ordering::Acquire)
 }
 /// Build the window and webview. Runs inside the event-loop handler, which is
 /// the only place that can hand out the target a window needs.
@@ -763,10 +755,8 @@ fn build_instance(target: &EventLoopWindowTarget<Msg>, options: &WryOptions) -> 
 
     // ...and the flag that says the loop has a webview is set in the same
     // callback that inserts it, so a close() cannot see one without the other.
-    if let Some(Ok(handle)) = LOOP.get()
-        && let Ok(mut built) = handle.built.lock()
-    {
-        *built = true;
+    if let Some(Ok(handle)) = LOOP.get() {
+        handle.built.store(true, Ordering::Release);
     }
     INSTANCES.with_borrow_mut(|instances| {
         instances.insert(

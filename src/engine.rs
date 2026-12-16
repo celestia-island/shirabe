@@ -4659,18 +4659,13 @@ mod tests {
     /// where the witness lives, because a test cannot catch its own revert.
     /// MUT:slot-samples -- put the old `break if taken { lowest } else {
     /// usize::MAX }` back and this fails.
-    /// MUT:built-flag-with-the-map -- the flag that says the loop has a webview
-    /// moves with the map that holds it, or a close leaves one without the
-    /// other: an empty map marked built, the next driver skips the build, and
-    /// every evaluate waits out its 25 s (round 37, bound by a reviewer; round
-    /// 38 found the fix had no witness -- three cuts of it left every suite
-    /// green, because with one server the webview is still there to answer).
-    /// The invariant is structural and so is the pin: the insert and the raise
-    /// are one GTK-thread callback, the clear and the drop are another, and the
-    /// GTK thread serialises the two -- so the pair cannot be seen apart. This
-    /// reads both callbacks and requires the pair to sit inside each.
+    /// The build flag is an atomic, not a mutex: there is no guard to hold, leak
+    /// or carry across the caller's wait. Six rounds of text pins over a mutex
+    /// each met the next spelling (a helper returning the guard, a destructure,
+    /// mem::forget, Box::leak, Rc::into_raw, a sink, a trait method) because a
+    /// text pin cannot prove a negative; this one is a type.
     #[test]
-    fn the_built_flag_moves_with_the_map() {
+    fn the_built_flag_is_an_atomic_and_the_map_moves_with_it() {
         let code = include_str!("wry_backend.rs");
         let body = |name: &str| {
             let at = code.find(name).expect(name);
@@ -4693,121 +4688,62 @@ mod tests {
             }
             &rest[open..end]
         };
-        // build_instance: the raise immediately before the insert, same body.
+        // The flag's type: an atomic. A mutex would bring its guard back.
+        assert!(
+            code.contains("built: AtomicBool,"),
+            "the build flag is not an atomic: a mutex guard is what six rounds could not pin"
+        );
+        assert!(
+            !code.contains("built: Mutex<bool>"),
+            "the build flag is a mutex again"
+        );
+        // Nothing locks it: no guard anywhere.
+        assert!(
+            !code.contains(".built.lock()"),
+            "something locks the build flag: a guard is back"
+        );
+        // The read is one atomic load, in the function new_locked calls.
+        let flag_fn = body("fn flag_needs_build(");
+        assert!(
+            flag_fn.contains(".built.load(Ordering::Acquire)"),
+            "flag_needs_build does not load the atomic"
+        );
+        // Build sets it, close clears it, each inside its own GTK-thread callback.
         let build = body("fn build_instance(");
-        let raise = build.find("*built = true;").expect("the raise");
+        let raise = build
+            .find(".built.store(true, Ordering::Release)")
+            .expect("the raise");
         let insert = build.find("instances.insert(").expect("the insert");
         assert!(
             raise < insert,
-            "the flag is raised before the insert: a close between them is the round-37 window"
+            "the flag is raised after the insert: a close between them is the round-37 window"
         );
-        // ...with nothing fallible between them. Hoisting the raise above the
-        // window and webview builders kept `raise < insert` true and left a
-        // failed build marked built (round 39, full-diff lane: lib 63/63 green,
-        // lifecycle 14/14 green). The raise must be the last thing before the
-        // insert, so no `?` and no `return Err` may sit between the two.
         let between = &build[raise..insert];
         assert!(
             !between.contains('?') && !between.contains("return Err"),
             "a fallible step sits between the raise and the insert: {between:?}"
         );
-        // close(): the clear and the drop, same body, and a lock rather than a try.
         let close = body("async fn close(&self)");
         let clear = close.find("instances.clear()").expect("the clear");
-        let drop = close.find("*built = false;").expect("the drop");
+        let drop = close
+            .find(".built.store(false, Ordering::Release)")
+            .expect("the drop");
         assert!(
             clear < drop,
             "the flag is dropped before the map is cleared"
         );
-        let close_code: String = close
-            .lines()
-            .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !close_code.contains("try_lock"),
-            "close() tries the flag: a collision leaves an empty map marked built"
-        );
-        // And the guard is not held across the build wait in new_locked.
-        // The flag is read by a function, so the guard is that function's
-        // local and cannot be carried past the caller's wait at all: the three
-        // shapes round 42's full-diff lane wrote (a Vec push, a closure, a
-        // struct field) cannot be expressed, because there is no binding in
-        // new_locked to carry. No text pin can prove a negative about every
-        // spelling; this one pins the boundary that makes them all impossible.
+        // ...and new_locked reads it through the function, without a lock of
+        // any kind: there is nothing left to hold across the wait.
         let new_locked = body("fn new_locked(");
-        let flag_fn = body("fn flag_needs_build(");
-        // ...and the guard is dropped, not leaked: mem::forget(built) inside the
-        // function holds the mutex for good and deadlocks build_instance's
-        // try_lock, with the boundary pin green (round 45, mutation lane).
         assert!(
-            !flag_fn.contains("forget"),
-            "flag_needs_build can leak the guard: a leaked lock hangs the build"
-        );
-
-        assert!(
-            flag_fn.contains("handle") && flag_fn.contains(".lock()"),
-            "flag_needs_build no longer reads the flag under its lock"
-        );
-        assert!(
-            new_locked.contains("flag_needs_build(&handle)?"),
+            new_locked.contains("flag_needs_build(&handle)"),
             "new_locked does not read the flag through the function"
         );
-        // ...and no lock of that mutex is taken in new_locked itself.
         let new_locked_code: String = new_locked
             .lines()
             .map(|l| l.split_once("//").map_or(l, |(c, _)| c))
             .collect::<Vec<_>>()
             .join("\n");
-        // Not the flag's name but any lock at all: a helper that reads the flag
-        // through another path, or a destructured `(built, _)` binding, keeps the
-        // guard alive without the spelling `.built` (round 44, full-diff lane). No
-        // lock taken in new_locked means no guard can be held across its wait,
-        // whatever it is called.
-        // ...and the file touches .built in exactly three places: close()'s drop, the
-        // function's read and build_instance's raise. A module-level helper, a UFCS
-        // `Mutex::lock(&handle.built)`, or a guard escaped through a sink all add
-        // another — the boundary pin reads one body, so the file is read too
-        // (round 45, full-diff lane: three shapes past it, one indirection out).
-        let flag_sites: Vec<&str> = code
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .filter(|l| l.contains(".built"))
-            .map(str::trim)
-            .collect();
-        assert_eq!(
-            flag_sites.len(),
-            3,
-            "wry_backend.rs touches .built in {} places, not the three allowed: {flag_sites:?}",
-            flag_sites.len()
-        );
-        assert!(
-            flag_sites.iter().all(|l| {
-                let l = *l;
-                l == ".built" || l.contains(".lock()")
-            }),
-            "a .built line is not one of the three known shapes: {flag_sites:?}"
-        );
-        // ...and no identifier `built` in new_locked at all: a destructuring
-        // `let LoopHandle { built, .. } = &*handle;` takes the guard without
-        // spelling `.built` or `.lock()` (round 46, full-diff lane).
-        let words = |s: &str| -> Vec<String> {
-            s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|w| !w.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
-        assert!(
-            !words(&new_locked_code).iter().any(|w| w == "built"),
-            "new_locked names the flag: a destructure holds the guard across its wait"
-        );
-        // ...and nothing leaks it: no forget (spelled or imported), no ManuallyDrop.
-        assert!(
-            !words(code)
-                .iter()
-                .any(|w| w == "forget" || w == "ManuallyDrop" || w == "leak" || w == "Box"),
-            "wry_backend.rs spells forget or ManuallyDrop: a leaked guard hangs the build"
-        );
         assert!(
             !new_locked_code.contains(".lock()"),
             "new_locked takes a lock: a guard held here would live across its wait: {new_locked_code:?}"
