@@ -103,16 +103,36 @@ fn live_entries(path: &PathBuf) -> Vec<Entry> {
         .collect()
 }
 
+/// Written to a sibling and renamed into place: a reader that catches the
+/// write must see the old file or the new one, never a truncated one. In
+/// place truncation made `/info` report `tabs_used: 0` spuriously — a
+/// reviewer's watchdog cut then read green or red depending on the moment,
+/// and the same window would let a caller believe the tab cap was free.
 fn write_entries(path: &PathBuf, entries: &[Entry]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)?;
-    for e in entries {
-        writeln!(file, "{}", serde_json::to_string(e).unwrap_or_default())?;
+    // A staging name of its own per write: two writers sharing one would
+    // rename each other's file away and the second would fail with ENOENT
+    // (a restart then answered "failed to write tab lease file").
+    let staging = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    ));
+    {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&staging)?;
+        for e in entries {
+            writeln!(file, "{}", serde_json::to_string(e).unwrap_or_default())?;
+        }
+        file.flush()?;
+        file.sync_all()?;
     }
-    file.flush()
+    std::fs::rename(&staging, path)
 }
 
 /// A held tab slot. Dropping it (or letting it die) releases the slot.
@@ -207,6 +227,87 @@ mod tests {
     fn clear_max() {
         // SAFETY: guarded by `serial` — see `with_lease`.
         unsafe { std::env::remove_var("SHIRABE_MAX_TABS") };
+    }
+
+    /// A reader that catches a write sees the whole old list or the whole new
+    /// one, never a truncated file. In-place truncation left a window in
+    /// which a reader saw nothing — `/info` reported `tabs_used: 0` for a
+    /// browser that was up, and a caller could believe the cap was free.
+    /// The race is a real one (a watchdog refreshes the lease every second),
+    /// so the test reproduces it with a reader of its own rather than by
+    /// timing a display suite.
+    ///
+    /// MUT:lease-atomic -- truncate the file in place before writing, and the
+    /// reader sees a partial list.
+    #[test]
+    fn a_reader_never_sees_a_truncated_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "shirabe-lease-atomic-{}-{:x}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lease.jsonl");
+        let entry = |id: &str| Entry {
+            id: id.to_string(),
+            hb: now_ms(),
+        };
+        write_entries(&file, &[entry("a")]).unwrap();
+        let readers = 4;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..readers {
+            let file = file.clone();
+            let stop = stop.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut partial = 0;
+                let mut empty = 0;
+                let mut reads = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let text = std::fs::read_to_string(&file).unwrap_or_default();
+                    reads += 1;
+                    if text.is_empty() {
+                        empty += 1;
+                        continue;
+                    }
+                    for line in text.lines() {
+                        if serde_json::from_str::<Entry>(line).is_err() {
+                            partial += 1;
+                        }
+                    }
+                }
+                (partial, empty, reads)
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut round = 0;
+        while std::time::Instant::now() < deadline {
+            round += 1;
+            if round % 2 == 0 {
+                write_entries(&file, &[entry("a"), entry("b")]).unwrap();
+            } else {
+                write_entries(&file, &[entry("a")]).unwrap();
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut partial = 0;
+        let mut empty = 0;
+        let mut reads = 0u64;
+        for h in handles {
+            let (p, e, r) = h.join().unwrap();
+            partial += p;
+            empty += e;
+            reads += r;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // The test is only worth anything if it read while the writer wrote:
+        // with the readers set to none it stayed green, having seen nothing.
+        assert!(
+            reads > 1_000,
+            "the readers saw too little of the writer to say anything: {reads} reads"
+        );
+        assert_eq!(partial, 0, "a reader saw a half-written entry");
+        assert_eq!(empty, 0, "a reader saw an empty lease for a live entry");
     }
 
     #[test]

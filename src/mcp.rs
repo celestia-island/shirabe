@@ -35,7 +35,10 @@ use schemars::JsonSchema;
 
 use crate::{DebugServerConfig, detect_proxy, start_debug_server};
 
-struct Server {
+/// One tool server. Cheap to clone (handles only); the HTTP transport builds a
+/// fresh instance per request, so every clone shares one browser.
+#[derive(Clone)]
+pub(crate) struct Server {
     base_url: Arc<RwLock<String>>,
     http: reqwest::Client,
 }
@@ -46,15 +49,50 @@ impl Server {
         format!("{base}/{path}")
     }
 
+    /// The debug API's base URL, waited for.
+    ///
+    /// The MCP face binds before the debug server behind it answers, and a
+    /// call landing in that window — a fraction of a second — used to fail
+    /// with "not running" as though the engine were down for good. That is
+    /// a transient state, so it is waited for here, bounded. (This is the
+    /// short window only. The browser's own boot can take thirty seconds on
+    /// a loaded machine; a call that lands in that one is handled by the
+    /// debug API, which waits a bounded time and then says the browser is
+    /// still starting.)
     async fn ensure_up(&self) -> Result<String, McpError> {
-        let url = self.base_url.read().await.clone();
-        if url.is_empty() {
-            return Err(McpError::internal_error(
-                "Browser engine is not running. Try running the `init` tool first to bootstrap the browser — this may download a pinned Chromium build on first use.",
-                None,
-            ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let url = self.base_url.read().await.clone();
+            if !url.is_empty() {
+                return Ok(url);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(McpError::internal_error(
+                    "Browser engine is not running. Try running the `init` tool first to bootstrap the browser — this may download a pinned Chromium build on first use.",
+                    None,
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(url)
+    }
+
+    /// What the debug API reports the engine is, or None while that server is
+    /// still coming up (or is gone).
+    ///
+    /// Asks /engine, not /info: /info queries the browser for its viewport,
+    /// which counts as activity, so a health check built on it would keep an
+    /// idle browser from ever being recycled.
+    async fn engine_state(&self) -> Option<(String, bool, bool)> {
+        let report = self.http_get("engine", &[]).await.ok()?;
+        let data = report.get("data")?;
+        let engine = data.get("engine").and_then(Value::as_str)?;
+        Some((
+            engine.to_string(),
+            data.get("connected").and_then(Value::as_bool)?,
+            data.get("starting")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ))
     }
 
     fn tool_result(text: impl Into<String>) -> CallToolResult {
@@ -70,22 +108,7 @@ impl Server {
             .send()
             .await
             .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
-        let status = resp.status();
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
-        if !status.is_success() {
-            let msg = v
-                .get("error")
-                .and_then(|e| e.as_str())
-                .unwrap_or("unknown error");
-            return Err(McpError::internal_error(
-                format!("debug server returned {status}: {msg}"),
-                None,
-            ));
-        }
-        Ok(v)
+        Self::answer(path, resp).await
     }
 
     async fn http_get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, McpError> {
@@ -108,13 +131,35 @@ impl Server {
             .send()
             .await
             .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
+        Self::answer(path, resp).await
+    }
+
+    async fn http_post_expect_ok(&self, path: &str, body: Value) -> Result<(), McpError> {
+        self.http_post(path, body).await.map(|_| ())
+    }
+
+    /// Read one debug-API answer whole: the JSON on success; the engine's own
+    /// message when it answered ok:false; the status when it is not 2xx.
+    ///
+    /// Every call into the API ends here, in one place, so that no helper can
+    /// forget a refusal. Three copies of this tail existed, and a mutation
+    /// review found that dropping the check from one of them changed nothing
+    /// any test could see. Tested on a response built in memory: the handlers
+    /// that do answer ok:false with 200 (history, console) need a page and a
+    /// display to reach, and the shape is what matters here. The debug API
+    /// is not uniform about it — most refusals are 400, 503 or 504 — which is
+    /// why a non-2xx is refused by the status it carries and a 2xx by the
+    /// body's ok flag: neither path reaches the other.
+    async fn answer(path: &str, resp: reqwest::Response) -> Result<Value, McpError> {
         let status = resp.status();
-        let v: Value = resp
-            .json()
+        let text = resp
+            .text()
             .await
             .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| McpError::internal_error(format!("Bad response body: {e}"), None))?;
         if !status.is_success() {
-            let msg = v
+            let msg = value
                 .get("error")
                 .and_then(|e| e.as_str())
                 .unwrap_or("unknown error");
@@ -123,27 +168,29 @@ impl Server {
                 None,
             ));
         }
-        Ok(v)
+        Self::refused(path, &value)?;
+        Ok(value)
     }
 
-    async fn http_post_fire_and_forget(&self, path: &str, body: Value) -> Result<(), McpError> {
-        let url = self.api(path).await;
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| McpError::internal_error(format!("HTTP request failed: {e}"), None))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(McpError::internal_error(
-                format!("debug server returned {status}: {text}"),
-                None,
-            ));
+    /// The debug API reports a logical failure as HTTP 200 with ok:false and
+    /// an error: a method the backend refuses, a closed browser channel, a
+    /// script that never replied. Reading only the status code turned those
+    /// into successes (with the wry backend, browser_navigate_back answered
+    /// "Navigated back" every time while the page never moved), so every call
+    /// into the API goes through this check.
+    fn refused(path: &str, answered: &Value) -> Result<(), McpError> {
+        if answered.get("ok").and_then(Value::as_bool) != Some(false) {
+            return Ok(());
         }
-        Ok(())
+        let reason = answered
+            .get("error")
+            .map(|e| {
+                e.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.to_string())
+            })
+            .unwrap_or_else(|| "ok: false without an error".to_string());
+        Err(McpError::internal_error(format!("{path}: {reason}"), None))
     }
 
     /// Start a fresh in-process debug server on an ephemeral loopback port and
@@ -314,7 +361,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("navigate", json!({"url": args.url}))
+        self.http_post_expect_ok("navigate", json!({"url": args.url}))
             .await?;
         Ok(Self::tool_result(format!("Navigated to {}", args.url)))
     }
@@ -325,7 +372,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("back", json!({})).await?;
+        self.http_post_expect_ok("back", json!({})).await?;
         Ok(Self::tool_result("Navigated back"))
     }
 
@@ -335,7 +382,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("forward", json!({})).await?;
+        self.http_post_expect_ok("forward", json!({})).await?;
         Ok(Self::tool_result("Navigated forward"))
     }
 
@@ -519,7 +566,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("click", json!({"selector": args.target}))
+        self.http_post_expect_ok("click", json!({"selector": args.target}))
             .await?;
         Ok(Self::tool_result(format!("Clicked: {}", args.target)))
     }
@@ -531,7 +578,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget(
+        self.http_post_expect_ok(
             "type",
             json!({
                 "selector": args.target,
@@ -551,7 +598,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget("press", json!({"key": args.key}))
+        self.http_post_expect_ok("press", json!({"key": args.key}))
             .await?;
         Ok(Self::tool_result(format!("Pressed: {}", args.key)))
     }
@@ -597,7 +644,7 @@ impl Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_up().await?;
-        self.http_post_fire_and_forget(
+        self.http_post_expect_ok(
             "resize",
             json!({"width": args.width, "height": args.height}),
         )
@@ -659,7 +706,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Close the headless browser, killing its Chrome process and releasing its tab slot (SHIRABE_MAX_TABS, default 3) for other sessions. The next browser tool call lazily restarts a fresh browser; use `init` for explicit boot control."
+        description = "Close the headless browser and release its tab slot (SHIRABE_MAX_TABS, default 3) for other sessions. The next browser tool call lazily restarts a fresh browser; use `init` for explicit boot control."
     )]
     async fn browser_close(
         &self,
@@ -714,7 +761,19 @@ fn initial_base_url() -> String {
 
 // ── public entry point ───────────────────────────────
 
-pub async fn run() -> Result<()> {
+/// Where the tool server is exposed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTransport {
+    /// Line-delimited JSON-RPC on stdin/stdout (the original behaviour).
+    Stdio,
+    /// Streamable HTTP on an address: what a node can dial when the engine
+    /// runs in a container, where there is no stdio to speak.
+    Http(std::net::SocketAddr),
+}
+
+/// Bring the in-process browser and debug server up and build the tool
+/// server, without serving it yet. Shared by both transports.
+pub(crate) async fn prepare() -> Result<Server> {
     // Install the rustls crypto provider once, before any reqwest::Client is
     // built (the debug server + browser download both use rustls-no-provider).
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -787,10 +846,636 @@ pub async fn run() -> Result<()> {
         base_url,
         http: client_builder.build().unwrap_or_default(),
     };
+    Ok(server)
+}
 
-    let transport = rmcp::transport::stdio();
-    let server_handle = server.serve(transport).await?;
-    server_handle.waiting().await?;
+/// Serve the tool server over the chosen transport.
+async fn serve_over(server: Server, transport: McpTransport) -> Result<()> {
+    match transport {
+        McpTransport::Stdio => {
+            let server_handle = server.serve(rmcp::transport::stdio()).await?;
+            server_handle.waiting().await?;
+            Ok(())
+        }
+        McpTransport::Http(bind) => serve_http(server, bind).await,
+    }
+}
 
+/// The original entry point: stdio.
+pub async fn run() -> Result<()> {
+    serve_over(prepare().await?, McpTransport::Stdio).await
+}
+
+/// Serve the same tools over stateless streamable HTTP.
+///
+/// Stateless on purpose: the evernight node dials an MCP entry with two
+/// independent POSTs per call (initialize, then tools/call) and never
+/// sends a session header, so a server that tracked sessions would reject
+/// every second request. json_response skips SSE framing for the same
+/// reason: nothing on the other end reads an event stream.
+///
+/// SHIRABE_MCP_TOKEN, when set, gates /mcp behind a bearer token. The debug
+/// API has no authentication layer at all, so a token is the only thing
+/// standing between a non-loopback bind and an open browser control
+/// surface; /health stays public: it answers liveness, and says whether a
+/// browser can be had (see health).
+pub async fn run_http(bind: std::net::SocketAddr) -> Result<()> {
+    serve_over(prepare().await?, McpTransport::Http(bind)).await
+}
+
+async fn serve_http(server: Server, bind: std::net::SocketAddr) -> Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+    };
+
+    // NeverSessionManager is rmcp's own "no sessions at all" mode; the
+    // stateful_mode/json_response switches alone would still allocate a
+    // session store that nothing ever uses.
+    //
+    // The host allow-list stays ON, seeded with the address this face is
+    // actually bound to. Clearing it would switch off rmcp's only defence
+    // against DNS rebinding, and this engine is itself a browser: a page that
+    // could make its hostname resolve to the engine's port would otherwise be
+    // able to drive it. Loopback stays on the list so a node dialing
+    // 127.0.0.1 is never refused.
+    // Cloned before the service takes ownership: the health probe asks the
+    // debug API what became of the browser.
+    let probe = server.clone();
+    let mcp = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts(allowed_hosts_for(bind)),
+    );
+
+    let app = axum::Router::new()
+        .route("/health", axum::routing::get(health))
+        .route("/mcp", axum::routing::any(serve_mcp))
+        .with_state(McpState {
+            mcp,
+            probe,
+            since: std::time::Instant::now(),
+            starting_since: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            token: std::env::var("SHIRABE_MCP_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty()),
+        });
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!(%bind, "mcp face listening (stateless streamable http)");
+    axum::serve(listener, app).await?;
     Ok(())
+}
+
+type McpService = rmcp::transport::streamable_http_server::StreamableHttpService<
+    Server,
+    rmcp::transport::streamable_http_server::session::never::NeverSessionManager,
+>;
+
+/// The Host headers the MCP face answers to: rmcp's defaults (loopback) plus
+/// the IP the face is bound to, plus the names in `SHIRABE_MCP_ALLOWED_HOSTS`
+/// (comma-separated). A wildcard bind (0.0.0.0 / ::) has no single address to
+/// admit, so through anything but loopback the face is reached under a
+/// configured name: a container's bridge IP, a node's own hostname. That is
+/// the knob for such a deployment — the check itself stays on, because this
+/// engine is a browser and DNS rebinding against it is a real attack.
+fn allowed_hosts_for(bind: std::net::SocketAddr) -> Vec<String> {
+    use rmcp::transport::streamable_http_server::StreamableHttpServerConfig;
+
+    let mut hosts = StreamableHttpServerConfig::default().allowed_hosts;
+    let ip = bind.ip();
+    if !ip.is_unspecified() {
+        add_host(&mut hosts, &ip.to_string());
+    }
+    for host in std::env::var("SHIRABE_MCP_ALLOWED_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+    {
+        add_host(&mut hosts, host);
+    }
+    hosts
+}
+
+/// Admit one more Host value unless it is blank or already listed.
+fn add_host(hosts: &mut Vec<String>, host: &str) {
+    let host = host.trim();
+    if !host.is_empty() && !hosts.iter().any(|h| h == host) {
+        hosts.push(host.to_string());
+    }
+}
+
+#[derive(Clone)]
+struct McpState {
+    mcp: McpService,
+    /// Asks the debug API what became of the browser; never wakes it.
+    probe: Server,
+    /// When the face came up, for the bound on "starting".
+    since: std::time::Instant,
+    /// When the current boot was first seen under way, cleared when it ends.
+    /// No clock ends a build any more (a cancelled build dropped its tab
+    /// lease), so this is the one bound a hung build has: past it, /health
+    /// says so instead of "starting" for ever.
+    starting_since: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    token: Option<String>,
+}
+
+/// How long the face tolerates the debug server not answering before it
+/// reports itself unavailable. That server binds within milliseconds of the
+/// face; if it has not answered after this, something is wrong, and
+/// "starting" would otherwise be the answer forever.
+const DEBUG_SERVER_START_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long a boot may be under way before /health stops calling it
+/// starting. Builds measured on a loaded host run to half a minute, and a
+/// container cut to a fiftieth of a CPU took two and a half minutes; ten
+/// minutes is past any honest one, and past it the engine is stuck.
+const BOOT_STUCK_AFTER: Duration = Duration::from_secs(600);
+
+/// What /health answers, given what the probe sees and how long the face has
+/// been up. The handler is this and nothing else, so the age is the face's
+/// and not a constant: with it forced to zero a face whose debug server never
+/// answers said "starting" for ever (a reviewer cut it so and every suite
+/// stayed green).
+///
+/// MUT:health-face-age -- pass a fixed age from the handler, and
+/// health_uses_the_faces_own_age fails.
+async fn health_response(
+    engine: Option<(String, bool, bool)>,
+    face_age: Duration,
+    boot_age: Option<Duration>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let (status, body) = health_answer(engine, face_age, boot_age);
+    (status, axum::Json(body)).into_response()
+}
+
+/// What health_answer decides from, decided so it can be tested with no server
+/// at all: what the debug API reports (None while it does not answer) and how
+/// long the face has been up.
+///
+/// tools/list answers with no browser at all, so a probe that stops there
+/// calls a dead engine healthy: measured, a container whose webview had
+/// panicked at boot still passed an initialize + tools/list smoke. So the
+/// answer carries the engine. "none" means an attempt to start the browser
+/// has failed, and that is a 503 — a health check then reads unhealthy
+/// instead of "up because the listener is fine". An engine that is being
+/// brought up right now is "starting": 200, so a health check stays calm
+/// and a smoke knows to wait before its first page call. An engine that was
+/// recycled for idling is down but has not failed: 200, with connected
+/// false, and nothing here wakes it.
+fn health_answer(
+    engine: Option<(String, bool, bool)>,
+    face_age: Duration,
+    boot_age: Option<Duration>,
+) -> (axum::http::StatusCode, Value) {
+    use axum::http::StatusCode;
+
+    match engine {
+        None if face_age < DEBUG_SERVER_START_BUDGET => (
+            StatusCode::OK,
+            json!({ "status": "starting", "engine": null, "connected": false }),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "engine": null, "connected": false }),
+        ),
+        // An engine whose last start failed stays unavailable while another
+        // attempt is under way: a health check that reads healthy for the
+        // few milliseconds of each retry would flap, and the engine cannot be
+        // used in that window either. The first boot is not this case: its
+        // label is the backend, not "none".
+        // MUT:health-none-mid-retry -- look at "starting" before "none" and a
+        // failed engine reads healthy for the milliseconds of each retry.
+        Some((label, _, _)) if label == "none" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unavailable", "engine": "none", "connected": false }),
+        ),
+        // A boot under way for longer than any honest one is not starting; it
+        // is stuck. No clock ends the build any more, so this is where a hung
+        // build is told apart from a slow one (a health check reads 503).
+        // MUT:boot-stuck -- drop this arm and a hung build reads starting
+        // for ever.
+        Some((label, _, true)) if boot_age.is_some_and(|age| age >= BOOT_STUCK_AFTER) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "stuck", "engine": label, "connected": false }),
+        ),
+        Some((label, _, true)) => (
+            StatusCode::OK,
+            json!({ "status": "starting", "engine": label, "connected": false }),
+        ),
+        Some((label, connected, _)) => (
+            StatusCode::OK,
+            json!({ "status": "ok", "engine": label, "connected": connected }),
+        ),
+    }
+}
+
+async fn health(
+    axum::extract::State(state): axum::extract::State<McpState>,
+) -> axum::response::Response {
+    let engine = state.probe.engine_state().await;
+    // The boot's own clock: noted when a boot is first seen under way and
+    // cleared when it is over, so a later boot starts its count again. The
+    // lock is let go before anything is awaited.
+    // The boot's own condition, read off the engine's own state at the call:
+    // a name bound to a constant would pass a pin on the name (a reviewer
+    // set under_way = false and kept every suite green).
+    let boot_age = {
+        let mut first_seen = state
+            .starting_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        boot_age_of(
+            &mut first_seen,
+            matches!(engine, Some((_, _, true))),
+            std::time::Instant::now(),
+        )
+    };
+    health_response(engine, state.since.elapsed(), boot_age).await
+}
+
+/// How long the current boot has been under way, by the face's own note:
+/// noted when a boot is first seen under way, forgotten when it is over, so a
+/// later boot starts its count again. No clock ends a build any more, so
+/// this is the one bound a hung build has. MUT:boot-stuck-note -- invert the
+/// condition or return None, and a stuck boot is never told apart (pinned by
+/// behaviour below, not by spelling).
+fn boot_age_of(
+    first_seen: &mut Option<std::time::Instant>,
+    under_way: bool,
+    now: std::time::Instant,
+) -> Option<Duration> {
+    if under_way {
+        let since = *first_seen.get_or_insert(now);
+        Some(now.duration_since(since))
+    } else {
+        *first_seen = None;
+        None
+    }
+}
+
+async fn serve_mcp(
+    axum::extract::State(state): axum::extract::State<McpState>,
+    headers: axum::http::HeaderMap,
+    mut req: axum::extract::Request,
+) -> axum::response::Response {
+    use tower::ServiceExt as _;
+
+    if let Some(expected) = &state.token {
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        if presented != Some(expected.as_str()) {
+            return axum::response::Response::builder()
+                .status(axum::http::StatusCode::UNAUTHORIZED)
+                .body(axum::body::Body::from("unauthorized"))
+                .unwrap_or_default();
+        }
+    }
+    // rmcp refuses a POST whose Accept lacks either application/json or
+    // text/event-stream (406 Not Acceptable). A real MCP client sends both,
+    // but the evernight node sends none at all — its reqwest client defaults
+    // to Accept: */* — so without this the node could never complete even an
+    // initialize. The face is stateless JSON by construction (see
+    // serve_http), so answering with application/json regardless of what the
+    // caller asked for is the honest response, not a negotiation.
+    req.headers_mut().insert(
+        axum::http::header::ACCEPT,
+        axum::http::HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    match state.mcp.clone().oneshot(req).await {
+        // The service answers with tower's boxed body; axum's Response wants
+        // its own Body, and the conversion is lossless.
+        Ok(resp) => resp.map(axum::body::Body::new),
+        Err(e) => {
+            tracing::error!(error = %e, "mcp request failed");
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from("mcp request failed"))
+                .unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_host;
+    use serde_json::json;
+    use std::time::Duration;
+
+    /// MUT:extra-hosts -- stop trimming or stop de-duplicating and the list
+    /// no longer equals the admitted set (a padded or repeated entry would be
+    /// sent to rmcp, which compares Host values exactly).
+    #[test]
+    fn extra_hosts_are_trimmed_admitted_once_and_blanks_ignored() {
+        let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        add_host(&mut hosts, "browser-engine.internal");
+        add_host(&mut hosts, " 127.0.0.1 ");
+        add_host(&mut hosts, "");
+        add_host(&mut hosts, "   ");
+        assert_eq!(hosts, ["localhost", "127.0.0.1", "browser-engine.internal"]);
+    }
+    /// The handler passes the face's own age, and an old face with no
+    /// debug server is unavailable, not starting for ever. A reviewer forced
+    /// the age to zero at the call site: lib 53 green, mcp_http 5 green.
+    ///
+    /// MUT:health-face-age -- the handler passes a fixed age (or the module's
+    /// source stops spelling `state.since.elapsed()` at that call), and the
+    /// second half fails; the first half fails if health_answer forgets the
+    /// age altogether.
+    #[tokio::test]
+    async fn health_uses_the_faces_own_age() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let young = super::health_response(None, Duration::from_secs(1), None).await;
+        assert_eq!(young.status(), StatusCode::OK, "{young:?}");
+        let old = super::health_response(
+            None,
+            super::DEBUG_SERVER_START_BUDGET + Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert_eq!(
+            old.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a face with no debug server, older than the budget: {old:?}"
+        );
+        // ...and the handler hands over the face's age as it is, not a value.
+        let source = include_str!("mcp.rs");
+        let code = &source[..source
+            .rfind("\n#[cfg(test)]\nmod tests")
+            .map(|at| at + 1)
+            .expect("the test module")];
+        // The call passes the face's own age: the one health_response in the
+        // handler takes state.since.elapsed() as its age, whatever else it takes.
+        let handler = &code[code.find("async fn health(").expect("health")..];
+        // Past the signature: a search from the start finds it and reads nothing.
+        // Past the signature, up to the next function of either kind: a plain
+        // `fn` after the handler (boot_age_of's definition) was read as part
+        // of it, and satisfied the call-site check by its definition alone.
+        let handler = match handler["async fn ".len()..].find("fn ") {
+            Some(at) => &handler[..at],
+            None => handler,
+        };
+        assert!(
+            handler.contains("state.since.elapsed()"),
+            "the handler slice is not the handler: {handler:?}"
+        );
+        // ...and the boot's own clock: the handler asks boot_age_of, which is
+        // pinned by behaviour in its own test (not by its spelling).
+        assert!(
+            handler.contains("boot_age_of("),
+            "the handler no longer asks how long the boot has been under way"
+        );
+        // ...and asks about the engine's own state, read off the probe at the call:
+        // a name bound to a constant passed a pin on the name (a reviewer set
+        // under_way = false and kept every suite green), so the pin is the
+        // expression the call hands over.
+        let call_at = handler.find("boot_age_of(").expect("the call");
+        // The call's own text, cut at its matching paren, and the second
+        // argument read out: a constant in the slot with the expression left
+        // as dead text after it passed the presence check (a reviewer wrote it
+        // that way).
+        let mut depth = 0usize;
+        let mut end = handler.len();
+        for (i, ch) in handler[call_at..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = call_at + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call = &handler[call_at..=end];
+        let args = &call["boot_age_of(".len()..call.len() - 1];
+        let mut depth = 0usize;
+        let mut commas = 0usize;
+        let mut second = String::new();
+        for ch in args.chars() {
+            match ch {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    if commas == 1 {
+                        second.push(ch);
+                    }
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if commas == 1 {
+                        second.push(ch);
+                    }
+                }
+                ',' if depth == 0 => commas += 1,
+                _ if commas == 1 => second.push(ch),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            second.trim(),
+            "matches!(engine, Some((_, _, true)))",
+            "the call no longer passes the engine's own state: {call}"
+        );
+
+        assert_eq!(
+            handler.matches("health_response(").count(),
+            1,
+            "the handler calls health_response more than once"
+        );
+        assert_eq!(
+            handler.matches("state.since.elapsed()").count(),
+            1,
+            "the handler no longer passes the face's own age"
+        );
+    }
+
+    /// The boot's own clock, by behaviour: a boot first seen under way is
+    /// noted and its age read from that note; a boot that is over is
+    /// forgotten, so the next one starts its count again. No clock ends a
+    /// build, so without this a hung one reads starting for ever.
+    /// MUT:boot-stuck-note -- invert the condition, return None, or never
+    /// forget a finished boot, and one of these fails.
+    #[test]
+    fn the_boots_age_is_noted_and_forgotten_by_behaviour() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut note = None;
+        // Nothing under way: nothing noted, nothing forgotten that was not there.
+        assert_eq!(super::boot_age_of(&mut note, false, t0), None);
+        // A boot under way: noted at its first sighting, age zero then.
+        assert_eq!(
+            super::boot_age_of(&mut note, true, t0),
+            Some(Duration::ZERO)
+        );
+        // Still under way later: the age is read from the first sighting.
+        let later = t0 + Duration::from_secs(600);
+        assert_eq!(
+            super::boot_age_of(&mut note, true, later),
+            Some(Duration::from_secs(600))
+        );
+        // Over: forgotten.
+        assert_eq!(super::boot_age_of(&mut note, false, later), None);
+        assert!(note.is_none(), "a finished boot was not forgotten");
+        // A second boot starts its count again, not at the first boot's age.
+        let t2 = later + Duration::from_secs(700);
+        assert_eq!(
+            super::boot_age_of(&mut note, true, t2),
+            Some(Duration::ZERO),
+            "the second boot was aged from the first"
+        );
+    }
+
+    /// The four answers /health can give, with no server involved.
+    ///
+    /// MUT:health-answer -- return 200 for a failed engine, or keep saying
+    /// starting forever, and the second or the first assertion fails.
+    #[test]
+    fn health_answer_names_every_state_it_can_report() {
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let (status, body) = super::health_answer(None, Duration::from_secs(1), None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        let (status, body) = super::health_answer(None, super::DEBUG_SERVER_START_BUDGET, None);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("unavailable"));
+
+        let (status, body) =
+            super::health_answer(Some(("none".into(), false, false)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["engine"], json!("none"));
+
+        // Idle: down, not failed — healthy, and it says the browser is down.
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), false, false)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["connected"], json!(false));
+
+        // Being brought up right now: healthy, and it says so — a smoke waits
+        // for "ok" before its first page call.
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), false, true)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        // ...unless it has been under way for longer than any honest boot: no
+        // clock ends the build any more, so this is where a hung one is told
+        // apart. MUT:boot-stuck -- drop the arm and this reads starting for ever.
+        let (status, body) = super::health_answer(
+            Some(("wry".into(), false, true)),
+            Duration::ZERO,
+            Some(super::BOOT_STUCK_AFTER),
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("stuck"));
+        // And a young boot, however old the face: still starting.
+        let (status, body) = super::health_answer(
+            Some(("wry".into(), false, true)),
+            Duration::from_secs(3600),
+            Some(super::BOOT_STUCK_AFTER - Duration::from_secs(1)),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("starting"));
+
+        // ...but not an engine whose last start failed: mid-retry it stays
+        // unavailable, or a health check would read healthy for the few
+        // milliseconds of each attempt.
+        let (status, body) =
+            super::health_answer(Some(("none".into(), false, true)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], json!("unavailable"));
+
+        let (status, body) =
+            super::health_answer(Some(("wry".into(), true, false)), Duration::ZERO, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["connected"], json!(true));
+    }
+    /// MUT:answer-honours-refusals -- drop the refused() call from answer and
+    /// the first assertion fails: a 200 with ok:false reads as a result.
+    #[tokio::test]
+    async fn answer_turns_ok_false_into_the_engines_message() {
+        let raw = axum::http::Response::builder()
+            .status(200)
+            .body(br#"{"ok":false,"error":"no script reply within 25000 ms"}"#.to_vec())
+            .unwrap();
+        let refused = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .expect_err("ok:false must be refused");
+        assert!(
+            format!("{refused:?}").contains("evaluate: no script reply"),
+            "{refused:?}"
+        );
+
+        // The other arm: an error status. The debug API is not uniform — five
+        // refusals come with 400/503/504, three with 200 — and this arm takes
+        // the engine's reason from the body and names the status. No test
+        // reached it (a full-diff review grepped: one hit, the format!).
+        // MUT:answer-honours-status -- answer a non-2xx as though ok, or drop
+        // the engine's reason from the message, and this fails.
+        let raw = axum::http::Response::builder()
+            .status(503)
+            .body(br#"{"ok":false,"error":"the browser is still starting (waited 20 s)"}"#.to_vec())
+            .unwrap();
+        let refused = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .expect_err("an error status must be refused");
+        let shown = format!("{refused:?}");
+        assert!(shown.contains("503"), "{shown}");
+        assert!(shown.contains("still starting"), "{shown}");
+
+        let raw = axum::http::Response::builder()
+            .status(200)
+            .body(br#"{"ok":true,"data":{"result":42}}"#.to_vec())
+            .unwrap();
+        let value = super::Server::answer("evaluate", reqwest::Response::from(raw))
+            .await
+            .expect("ok:true is a result");
+        assert_eq!(value["data"]["result"], json!(42));
+    }
+    /// MUT:ensure-up-waits -- answer "not running" as soon as the URL is
+    /// unpublished and the first half fails: the URL is published 300 ms in.
+    #[tokio::test]
+    async fn ensure_up_waits_for_a_debug_server_that_is_still_starting() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        let base_url = Arc::new(RwLock::new(String::new()));
+        let server = super::Server {
+            base_url: Arc::clone(&base_url),
+            http: reqwest::Client::new(),
+        };
+        let publisher = Arc::clone(&base_url);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            *publisher.write().await = "http://127.0.0.1:1".to_string();
+        });
+        let url = tokio::time::timeout(Duration::from_secs(5), server.ensure_up())
+            .await
+            .expect("bounded")
+            .expect("published in time");
+        assert_eq!(url, "http://127.0.0.1:1");
+
+        // And when nothing ever publishes: the answer is an error, not a hang.
+        let dead = super::Server {
+            base_url: Arc::new(RwLock::new(String::new())),
+            http: reqwest::Client::new(),
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), dead.ensure_up()).await;
+        assert!(
+            waited.is_ok() && waited.unwrap().is_err(),
+            "an error after the wait"
+        );
+    }
 }

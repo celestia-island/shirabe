@@ -21,6 +21,13 @@
 //! Select a backend explicitly with `SHIRABE_BACKEND=chrome|chromium|edge|auto`
 //! (default `auto`). Whatever is chosen, [`resolve`] returns the executable
 //! path; the CDP engine then drives it uniformly.
+//!
+//! `wry` (feature `wry-backend`) is the exception to all of the above: it has
+//! no executable to resolve, because the page is a WebKitGTK webview inside
+//! this process. It is parsed here so that it can be selected and labelled
+//! like the others, and every lookup answers nothing for it — an earlier
+//! version mapped it onto Chrome's paths and would have handed a caller who
+//! asked for wry a Chrome binary.
 
 use std::path::{Path, PathBuf};
 
@@ -42,6 +49,10 @@ pub enum Backend {
     /// Servo — driven through the FFI engine contract
     /// (`libshirabe_engine_servo`). Requires the `foreign-engine` feature.
     Servo,
+    /// A WebKitGTK webview driven in-process through tauri/wry — no browser
+    /// binary to find, no devtools socket to dial. Requires the
+    /// `wry-backend` feature and a display (there is no offscreen backend).
+    Wry,
     /// Let shirabe pick the first backend that resolves. This is the default.
     Auto,
 }
@@ -59,6 +70,7 @@ impl Backend {
             Some("edge") => Backend::Edge,
             Some("firefox") => Backend::Firefox,
             Some("servo") => Backend::Servo,
+            Some("wry") => Backend::Wry,
             _ => Backend::Auto,
         }
     }
@@ -75,6 +87,7 @@ impl Backend {
         const EDGE: &[Backend] = &[Backend::Edge];
         const FIREFOX: &[Backend] = &[Backend::Firefox];
         const SERVO: &[Backend] = &[Backend::Servo];
+        const WRY: &[Backend] = &[Backend::Wry];
         match self {
             Backend::Auto => AUTO,
             Backend::Chrome => CHROME,
@@ -82,6 +95,7 @@ impl Backend {
             Backend::Edge => EDGE,
             Backend::Firefox => FIREFOX,
             Backend::Servo => SERVO,
+            Backend::Wry => WRY,
         }
     }
 
@@ -93,6 +107,7 @@ impl Backend {
             Backend::Edge => "edge",
             Backend::Firefox => "firefox",
             Backend::Servo => "servo",
+            Backend::Wry => "wry",
             Backend::Auto => "auto",
         }
     }
@@ -129,8 +144,9 @@ impl Backend {
             Backend::Chromium => &["CHROMIUM_PATH"],
             Backend::Edge => &["EDGE_PATH"],
             // Foreign backends are pinned by SHIRABE_ENGINE_PATH at the FFI
-            // layer, not by a per-backend executable env here.
-            Backend::Firefox | Backend::Servo | Backend::Auto => &[],
+            // layer, not by a per-backend executable env here; wry has no
+            // executable at all (the webview is linked in).
+            Backend::Firefox | Backend::Servo | Backend::Wry | Backend::Auto => &[],
         }
     }
 }
@@ -214,8 +230,10 @@ pub fn resolve_executable() -> Result<String, String> {
 /// Probe `$PATH` (and a handful of well-known install locations) for the first
 /// executable belonging to `backend`. Mirrors the lookup `browser_fetch` does
 /// for Chrome, generalised to the whole Chromium family.
-fn system_candidates(backend: Backend) -> Vec<PathBuf> {
-    let names: &[&str] = match backend {
+/// The executables to look for, by name: the whole Chromium family for
+/// Auto, nothing for a backend that has no executable.
+fn candidate_names(backend: Backend) -> &'static [&'static str] {
+    match backend {
         Backend::Chrome => &[
             "google-chrome",
             "google-chrome-stable",
@@ -226,7 +244,8 @@ fn system_candidates(backend: Backend) -> Vec<PathBuf> {
         Backend::Chromium => &["chromium", "chromium-browser"],
         Backend::Edge => &["microsoft-edge", "microsoft-edge-stable"],
         // Foreign backends reach this fn only defensively; return nothing.
-        Backend::Firefox | Backend::Servo => &[],
+        // The wry backend belongs here too: it has no browser executable.
+        Backend::Firefox | Backend::Servo | Backend::Wry => &[],
         Backend::Auto => &[
             "google-chrome",
             "google-chrome-stable",
@@ -234,7 +253,11 @@ fn system_candidates(backend: Backend) -> Vec<PathBuf> {
             "chromium",
             "microsoft-edge",
         ],
-    };
+    }
+}
+
+fn system_candidates(backend: Backend) -> Vec<PathBuf> {
+    let names = candidate_names(backend);
 
     let mut hits = Vec::new();
 
@@ -271,10 +294,13 @@ fn well_known_locations(backend: Backend) -> &'static [&'static str] {
         (true, _) => match backend {
             Backend::Chromium => &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
             Backend::Edge => &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
-            // Auto + Chrome fall back to Chrome's well-known macOS path.
+            // Foreign backends have no executable at all; only Auto + Chrome
+            // fall back to Chrome's well-known macOS path.
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             _ => &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
         },
         (false, true) => match backend {
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             Backend::Chromium => &[r"C:\Program Files\Chromium\Application\chrome.exe"],
             Backend::Edge => &[r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"],
             _ => &[
@@ -283,6 +309,7 @@ fn well_known_locations(backend: Backend) -> &'static [&'static str] {
             ],
         },
         _ => match backend {
+            Backend::Firefox | Backend::Servo | Backend::Wry => &[],
             Backend::Chromium => &[
                 "/usr/bin/chromium",
                 "/usr/bin/chromium-browser",
@@ -337,6 +364,7 @@ mod tests {
             ("EDGE", Backend::Edge),
             ("firefox", Backend::Firefox),
             ("SERVO", Backend::Servo),
+            ("wry", Backend::Wry),
             ("unknown", Backend::Auto),
         ] {
             unsafe { std::env::set_var("SHIRABE_BACKEND", raw) };
@@ -368,6 +396,33 @@ mod tests {
                 Some(v) => std::env::set_var("SHIRABE_BACKEND", v),
                 None => std::env::remove_var("SHIRABE_BACKEND"),
             }
+        }
+    }
+
+    // Pure data, so the test does not depend on which browsers happen to be
+    // installed on the machine that runs it (the first version looked for
+    // google-chrome on disk and failed wherever Chrome was absent).
+    // MUT:auto-expands -- fold Backend::Wry into the Auto arm, or empty the
+    // Auto arm, and the first assertion fails; map a foreign backend back
+    // onto Chrome's well-known paths and the second one does.
+    // MUT:auto-paths -- that second half under its own name: map a foreign
+    // backend back onto Chrome's well-known paths and it fails.
+    #[test]
+    fn auto_still_expands_to_the_chrome_candidates() {
+        let auto = candidate_names(Backend::Auto);
+        assert!(
+            auto.contains(&"google-chrome") && auto.contains(&"microsoft-edge"),
+            "Auto must expand to the Chromium family: {auto:?}"
+        );
+        for foreign in [Backend::Wry, Backend::Firefox, Backend::Servo] {
+            assert!(
+                candidate_names(foreign).is_empty(),
+                "{foreign:?} has no executable"
+            );
+            assert!(
+                well_known_locations(foreign).is_empty(),
+                "{foreign:?} must not be mapped onto Chrome's paths"
+            );
         }
     }
 }
