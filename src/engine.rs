@@ -1570,7 +1570,10 @@ async fn attach_ws_url(endpoint: &str) -> Result<String, String> {
 /// The page a run reuses: the first `type=page` target that carries a
 /// WebSocket URL. Non-page targets and socketless pages are skipped, so a
 /// browser_ui entry or a socketless page in front never wins.
-fn pick_page_target(targets: &serde_json::Value, list_url: &str) -> Result<String, String> {
+pub(super) fn pick_page_target(
+    targets: &serde_json::Value,
+    list_url: &str,
+) -> Result<String, String> {
     targets
         .as_array()
         .and_then(|list| {
@@ -4406,8 +4409,8 @@ async fn await_op<T: Serialize>(
 mod tests {
     use super::{
         BrowserCommand, OwnerKind, ProfileSpec, attach_version_url, backend_label_for,
-        parse_profile_dir, png_dimensions_from_base64, profile_dir_for, profile_dir_from_env,
-        resolve_url, valid_owner_id, watchdog_tick,
+        parse_profile_dir, pick_page_target, png_dimensions_from_base64, profile_dir_for,
+        profile_dir_from_env, resolve_url, valid_owner_id, watchdog_tick,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -4541,21 +4544,29 @@ mod tests {
     /// a non-page target) reds the page-choice case.
     #[test]
     fn attach_picks_the_first_page_target() {
-        let list = r#"[
+        // MUT:attach-browser-level-ws -- taking the first entry regardless
+        // of type (the browser-level socket first) reds the first case.
+        let with_browser = r#"[
             {"type":"browser","webSocketDebuggerUrl":"ws://b"},
-            {"type":"page","webSocketDebuggerUrl":"ws://p1"},
-            {"type":"page","webSocketDebuggerUrl":"ws://p2"}
+            {"type":"page","webSocketDebuggerUrl":"ws://p1"}
         ]"#;
-        let parsed: serde_json::Value = serde_json::from_str(list).unwrap();
-        let picked = parsed
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-            .and_then(|t| t.get("webSocketDebuggerUrl"))
-            .and_then(|v| v.as_str())
-            .unwrap();
-        assert_eq!(picked, "ws://p1");
+        let parsed: serde_json::Value = serde_json::from_str(with_browser).unwrap();
+        assert_eq!(
+            pick_page_target(&parsed, "http://x/json/list").unwrap(),
+            "ws://p1",
+        );
+        // MUT:attach-socketless-page-fatal -- a socketless page in front
+        // must be skipped, not fatal: find+and_then stops at it and answers
+        // no page, so dropping the filter-and-find_map reds this case.
+        let socketless_first = r#"[
+            {"type":"page"},
+            {"type":"page","webSocketDebuggerUrl":"ws://p9"}
+        ]"#;
+        let parsed: serde_json::Value = serde_json::from_str(socketless_first).unwrap();
+        assert_eq!(
+            pick_page_target(&parsed, "http://x/json/list").unwrap(),
+            "ws://p9",
+        );
     }
 
     /// No clock ends a build. A timeout here returned Err while the GTK thread
