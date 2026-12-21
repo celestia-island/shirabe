@@ -776,7 +776,7 @@ pub enum McpTransport {
 pub(crate) async fn prepare() -> Result<Server> {
     // Install the rustls crypto provider once, before any reqwest::Client is
     // built (the debug server + browser download both use rustls-no-provider).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_provider();
 
     let base_url = Arc::new(RwLock::new(String::new()));
 
@@ -1447,7 +1447,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_up_waits_for_a_debug_server_that_is_still_starting() {
         #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_ring_provider();
         use std::sync::Arc;
         use tokio::sync::RwLock;
 

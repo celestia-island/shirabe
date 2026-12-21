@@ -530,7 +530,7 @@ fn download_to_cache_inner(
 /// (default 600) so first-use downloads behind a forward proxy can egress.
 #[cfg(feature = "runtime-fetch")]
 fn fetch_with_retry(url: &str, expected: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    install_ring_provider();
+    crate::tls::install_ring_provider();
     let timeout = std::env::var("SHIRABE_DOWNLOAD_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -743,14 +743,6 @@ fn flavor_name(f: Flavor) -> &'static str {
 /// unverified tree even in builds without `runtime-fetch`.
 fn log(msg: &str) {
     eprintln!("[shirabe] {msg}");
-}
-
-/// Install the `ring` crypto provider as the process default. reqwest is built
-/// with `rustls-no-provider`, so it has no TLS provider until this runs.
-/// Idempotent: a second call is a no-op (install_default returns Err).
-#[cfg(feature = "runtime-fetch")]
-fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Per-process counter making each download's temp dir unique, so concurrent

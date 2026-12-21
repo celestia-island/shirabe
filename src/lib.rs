@@ -39,6 +39,7 @@ mod lease;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod resolver;
+pub mod tls;
 #[cfg(feature = "mcp")]
 pub mod vision;
 #[cfg(feature = "wry-backend")]
