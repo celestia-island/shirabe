@@ -23,6 +23,13 @@ enum Command {
         /// Proxy server for Chrome.
         #[arg(long)]
         proxy: Option<String>,
+
+        /// Attach to a browser that is already running instead of starting one:
+        /// a devtools endpoint like http://127.0.0.1:9222, or a browser
+        /// WebSocket URL. Rule 10.6's reuse path; the attached browser is
+        /// never closed by shirabe.
+        #[arg(long)]
+        connect: Option<String>,
     },
     /// Run the MCP (Model Context Protocol) server. Hosts the headless browser
     /// in-process and exposes its automation tools over stdio by default, or
@@ -49,7 +56,12 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.cmd {
-        Some(Command::Debug { port, url, proxy }) => {
+        Some(Command::Debug {
+            port,
+            url,
+            proxy,
+            connect,
+        }) => {
             tracing::info!("Starting shirabe debug server on port {}", port);
 
             let cfg = shirabe::DebugServerConfig {
@@ -58,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
                 dist_dir: "(standalone)".to_string(),
                 package_name: "shirabe".to_string(),
                 proxy,
+                connect,
             };
 
             shirabe::start_debug_server(cfg, port).await?;

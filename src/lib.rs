@@ -15,6 +15,7 @@
 //!     dist_dir: String::new(),
 //!     package_name: String::new(),
 //!     proxy: None,
+//!     connect: None,
 //! };
 //! start_debug_server(cfg, 3001).await?;
 //! # Ok(())

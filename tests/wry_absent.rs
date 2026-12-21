@@ -104,6 +104,7 @@ async fn asking_for_wry_without_the_feature_is_refused_by_name() {
             dist_dir: "(test)".to_string(),
             package_name: "shirabe".to_string(),
             proxy: None,
+            connect: None,
         };
         let _ = shirabe::start_debug_server(cfg, port).await;
     });
