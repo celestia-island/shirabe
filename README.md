@@ -204,6 +204,17 @@ the MCP server's env configuration — but the defaults are deliberately strict:
 | `SHIRABE_LEASE_FILE` | temp dir | Location of the tab-lease heartbeat file (mainly for tests). |
 | `SHIRABE_PROFILE_DIR` | unset | A directory the browser keeps its profile in. A value with a colon is read as `<root>:<workspace|user>:<owner_id>` (a leading Windows drive letter is part of the root) and resolved to `<root>/profiles/<kind>/<owner_id>`, so two owners never share logins; a mistyped value is refused rather than taken for a path. |
 
+## Attach to a running browser
+
+shirabe debug --connect <endpoint> reuses a browser that is already running
+instead of starting one. The endpoint is a devtools HTTP port
+("127.0.0.1:9222"), a full URL ("http://127.0.0.1:9222"), or a browser
+WebSocket URL ("ws://..."). shirabe probes the target list and reuses its
+first page; the browser is never closed by shirabe and takes no slot in the
+tab lease, because it belongs to whoever started it. Pair it with
+SHIRABE_PROFILE_DIR when you own the browser: the two together are the
+persistent-profile-plus-fixed-port shape workspace browser lanes ask for.
+
 Recycling always prefers a graceful `Browser.close` on the browser-level
 devtools socket, so the whole Chromium process tree exits — killing only the
 main process would orphan its renderer/gpu/network children on Windows. Under

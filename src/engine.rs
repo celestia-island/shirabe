@@ -776,6 +776,9 @@ pub(super) struct SpawnOptions {
     /// pins cookies and storage so a later browser on the same directory
     /// resumes the same logins. Resolve it through profile_dir_for.
     pub profile_dir: Option<PathBuf>,
+    /// Attach to an already-running browser instead of spawning one. See
+    /// DebugServerConfig::connect.
+    pub connect: Option<String>,
 }
 
 /// Who owns a browser profile.
@@ -905,10 +908,15 @@ pub(super) async fn spawn_browser(
     // Idle watchdog input: bumped by the dispatch loop on every command.
     let last_activity = Arc::new(Mutex::new(Instant::now()));
 
-    // Resource guard: every browser occupies a slot in the machine-wide tab
-    // lease (SHIRABE_MAX_TABS, default 3). Denied unless the caller explicitly
-    // overrides the cap.
-    let lease = TabLease::acquire(opts.tab_override)?;
+    // Resource guard: every browser shirabe *starts* occupies a slot in the
+    // machine-wide tab lease (SHIRABE_MAX_TABS, default 3); denied unless the
+    // caller explicitly overrides the cap. Attaching takes no slot: the
+    // browser (and its tab) belongs to whoever started it.
+    let attach = opts.connect.clone();
+    let lease = match attach.is_some() {
+        true => None,
+        false => Some(TabLease::acquire(opts.tab_override)?),
+    };
 
     // The wry backend has no browser binary, no devtools socket and no child
     // process: everything below this branch (resolve, port picking, CDP) is
@@ -919,6 +927,9 @@ pub(super) async fn spawn_browser(
         crate::backend::Backend::from_env(),
         crate::backend::Backend::Wry
     ) {
+        let Some(lease) = lease else {
+            return Err("SHIRABE_BACKEND=wry cannot attach to an existing browser".to_string());
+        };
         return spawn_wry(
             opts,
             cmd_tx,
@@ -946,15 +957,23 @@ pub(super) async fn spawn_browser(
         );
     }
 
-    let exe = resolve_executable_blocking().await?;
-
     // pick_free_port hands Chromium a port number through a TOCTOU window
     // (bind :0 → drop → Chrome rebinds); a sibling that grabs the port in
     // between leaves devtools dead. Detect that (devtools never answers)
     // and retry on a fresh port instead of failing the spawn outright.
     // kill_on_drop reaps the lost-race child when the loop iteration's
     // binding goes out of scope.
-    let (child, port, ws_url) = {
+    // Two ways to get a browser: attach to one that already runs (rule 10.6
+    // asks for that first) or start our own. The tuple shape keeps the rest of
+    // this function identical for both: in attach mode there is no child to
+    // reap and no devtools port of ours to close.
+    let (child, port, ws_url): (Option<Child>, Option<u16>, String) = if let Some(endpoint) =
+        attach.clone()
+    {
+        (None, None, attach_ws_url(&endpoint).await?)
+    } else {
+        let exe = resolve_executable_blocking().await?;
+
         let mut last_err = None;
         let mut outcome = None;
         for _ in 0..3 {
@@ -1010,12 +1029,14 @@ pub(super) async fn spawn_browser(
                 }
             }
         }
-        outcome.ok_or_else(|| {
-            format!(
-                "devtools never answered on 3 fresh ports — last error: {}",
-                last_err.unwrap_or_else(|| "unknown".into())
-            )
-        })?
+        outcome
+            .map(|(child, port, url)| (Some(child), Some(port), url))
+            .ok_or_else(|| {
+                format!(
+                    "devtools never answered on 3 fresh ports — last error: {}",
+                    last_err.unwrap_or_else(|| "unknown".into())
+                )
+            })?
     };
 
     let (ws, _resp) = tokio_tungstenite::connect_async(&ws_url)
@@ -1368,7 +1389,7 @@ pub(super) async fn spawn_browser(
     // when its JS heap exceeds the per-tab ceiling (default 150 MiB).
     let idle_timeout = idle_recycle_timeout();
     let mem_limit = tab_mem_limit_bytes();
-    let watch_lease = lease.clone();
+    let watch_lease: Option<TabLease> = lease.clone();
     let watch_activity = last_activity.clone();
     let watch_client = client.clone();
     let watch_tx = cmd_tx.clone();
@@ -1377,7 +1398,9 @@ pub(super) async fn spawn_browser(
             if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {
                 break;
             }
-            watch_lease.refresh();
+            if let Some(lease) = watch_lease.as_ref() {
+                lease.refresh();
+            }
             if should_recycle(true, watch_activity.lock().await.elapsed(), idle_timeout) {
                 tracing::info!("Browser idle for {idle_timeout:?} — recycling");
                 let _ = watch_tx.send(BrowserCommand::Shutdown).await;
@@ -1418,8 +1441,11 @@ pub(super) async fn spawn_browser(
                 // exit, whereas killing only the main process orphans the
                 // renderer/gpu/network children on Windows. Falls back to
                 // kill_on_drop when Chrome is already unreachable.
-                let _ = tokio::time::timeout(Duration::from_secs(8), graceful_browser_close(port))
-                    .await;
+                if let Some(port) = port {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(8), graceful_browser_close(port))
+                            .await;
+                }
                 break;
             }
             let c = std::sync::Arc::clone(&client);
@@ -1435,6 +1461,85 @@ pub(super) async fn spawn_browser(
         tx: cmd_tx,
         connected,
     })
+}
+
+/// The `/json/version` URL for an attach target.
+///
+/// The value is either a devtools HTTP endpoint ("http://127.0.0.1:9222") or an
+/// already-resolved browser WebSocket URL ("ws://..."). A WebSocket URL is used
+/// as given (None); otherwise the version endpoint is built from the origin,
+/// so a trailing slash, a json/version path or a bare host:port all resolve the
+/// same way. Anything else is refused with the reason: falling back to spawning
+/// would hide a typo in the endpoint the caller asked to attach to.
+fn attach_version_url(endpoint: &str) -> Result<Option<String>, String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("connect: the browser endpoint is empty".to_string());
+    }
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        return Ok(None);
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let rest = with_scheme
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| format!("connect: {endpoint} has no scheme"))?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path.trim_matches('/')),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("connect: {endpoint} names no host"));
+    }
+    let version_path = if path.is_empty() {
+        "json/version".to_string()
+    } else if path.ends_with("json/version") {
+        path.to_string()
+    } else {
+        format!("{path}/json/version")
+    };
+    Ok(Some(format!("http://{authority}/{version_path}")))
+}
+
+/// Resolve an attach target to a page WebSocket URL to connect to.
+///
+/// A direct ws:// value is used as given. An HTTP endpoint is probed through
+/// its target list: the browser-level socket that /json/version hands out
+/// only serves Target.*/Browser.* - Page.navigate on it answers "wasn't
+/// found" - so the first page target in the list is the one this run reuses.
+async fn attach_ws_url(endpoint: &str) -> Result<String, String> {
+    if endpoint.trim().starts_with("ws://") || endpoint.trim().starts_with("wss://") {
+        return Ok(endpoint.trim().to_string());
+    }
+    let base = attach_version_url(endpoint)?
+        .ok_or_else(|| "connect: the endpoint resolved to itself".to_string())?;
+    let list_url = base
+        .split_once("/json/")
+        .map(|(origin, _)| format!("{origin}/json/list"))
+        .unwrap_or_else(|| base.clone());
+    let body = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = reqwest::get(&list_url).await?;
+        response.text().await
+    })
+    .await
+    .map_err(|_| format!("connect: {list_url} timed out after 5s"))?
+    .map_err(|e: reqwest::Error| format!("connect: {list_url} failed: {e}"))?;
+    let targets: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("connect: {list_url} is not JSON: {e}"))?;
+    targets
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                .and_then(|t| t.get("webSocketDebuggerUrl"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        })
+        .ok_or_else(|| format!("connect: {list_url} lists no page to reuse"))
 }
 
 /// The label `/info` reports for the backend this process drives.
@@ -2779,6 +2884,8 @@ struct DebugState {
     /// router's included) must see that write.
     browser_engine: Arc<std::sync::RwLock<String>>,
     proxy: Option<String>,
+    /// Endpoint to attach to instead of spawning (DebugServerConfig::connect).
+    connect: Option<String>,
 }
 
 impl DebugState {
@@ -2817,6 +2924,12 @@ pub struct DebugServerConfig {
     pub package_name: String,
     /// Optional proxy server for Chrome (e.g. "http://localhost:7890").
     pub proxy: Option<String>,
+    /// Attach to a browser that is already running instead of starting one:
+    /// a devtools HTTP endpoint ("http://127.0.0.1:9222") or a browser
+    /// WebSocket URL ("ws://..."). This is rule 10.6 first step in code:
+    /// probe the endpoint and reuse it. None keeps the historical
+    /// behaviour. A browser shirabe attached to is never closed by shirabe.
+    pub connect: Option<String>,
 }
 
 pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyhow::Result<()> {
@@ -2846,6 +2959,7 @@ pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyh
         spawns_in_progress: Arc::new(AtomicU64::new(0)),
         browser_engine: Arc::new(std::sync::RwLock::new(String::new())),
         proxy: cfg.proxy.clone(),
+        connect: cfg.connect.clone(),
         start_time: Instant::now(),
     };
 
@@ -2989,6 +3103,7 @@ async fn spawn_attempt(state: &DebugState, tab_override: bool) -> Option<Arc<Bro
         proxy: state.proxy.clone(),
         tab_override,
         profile_dir,
+        connect: state.connect.clone(),
     };
     // No timeout around the attempt. A timeout cancelled the future, and the
     // tab lease lives in it: a boot that outlived the bound went on building
@@ -4645,8 +4760,10 @@ mod tests {
                 "{name} is bounded again: a cancelled attempt drops its lease"
             );
         }
+        // The acquire lives in the spawn arm of the attach/spawn match; the
+        // attach arm returns before it and deliberately holds no lease.
         let lease_at = code
-            .find("let lease = TabLease::acquire(")
+            .find("false => Some(TabLease::acquire(opts.tab_override)?")
             .expect("the lease");
         let hand_at = code[lease_at..]
             .find("return spawn_wry(")

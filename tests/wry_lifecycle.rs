@@ -184,6 +184,7 @@ async fn serve(port: u16) {
             dist_dir: "(test)".to_string(),
             package_name: "shirabe".to_string(),
             proxy: None,
+            connect: None,
         };
         let _ = shirabe::start_debug_server(cfg, port).await;
     });

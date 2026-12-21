@@ -213,6 +213,7 @@ impl Server {
             proxy: std::env::var("SHIRABE_DOWNLOAD_PROXY")
                 .ok()
                 .filter(|s| !s.is_empty()),
+            connect: None,
         };
         let target = format!("http://127.0.0.1:{port}");
         tokio::spawn(async move {
@@ -792,6 +793,7 @@ pub(crate) async fn prepare() -> Result<Server> {
         proxy: std::env::var("SHIRABE_DOWNLOAD_PROXY")
             .ok()
             .filter(|s| !s.is_empty()),
+        connect: None,
     };
     let base_url_clone = Arc::clone(&base_url);
     tokio::spawn(async move {
