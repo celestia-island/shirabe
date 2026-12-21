@@ -2,7 +2,10 @@
 //!
 //! reqwest is built with `rustls-no-provider`, so nothing is installed until
 //! one of the entry points calls [`install_ring_provider`]. Keeping the call
-//! in one place means the deprecation allowance below covers every caller
+//! in one place means the deprecation allowance below covers every library,
+//! binary and test caller. The build script is the one exception: Cargo
+//! compiles it as its own crate with only `[build-dependencies]`, before
+//! this library exists, so it keeps its own scoped copy of the call.
 //! (and a future deprecation elsewhere still fails the build).
 
 /// Install the `ring` crypto provider as the process default.

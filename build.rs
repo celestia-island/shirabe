@@ -298,6 +298,11 @@ fn archive_url(flavor: &str, ver: &str, id: &str) -> String {
 /// Install the `ring` crypto provider as the process default. reqwest is built
 /// with `rustls-no-provider`, so it has no TLS provider until this runs.
 ///
+/// A build script cannot call the library helper in `src/tls.rs`: Cargo
+/// compiles it as a separate crate against `[build-dependencies]` only,
+/// before the library is built, so this is the one place the call has to be
+/// repeated.
+///
 /// rustls deprecated the ring provider in 0.23.48 because it has no
 /// post-quantum key exchange. shirabe ships the ring backend deliberately: it
 /// is the provider the `ring` feature already pulls in for every platform we

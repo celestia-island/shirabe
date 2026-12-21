@@ -1446,7 +1446,6 @@ mod tests {
     /// unpublished and the first half fails: the URL is published 300 ms in.
     #[tokio::test]
     async fn ensure_up_waits_for_a_debug_server_that_is_still_starting() {
-        #[allow(deprecated)]
         crate::tls::install_ring_provider();
         use std::sync::Arc;
         use tokio::sync::RwLock;
