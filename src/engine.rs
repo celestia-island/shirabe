@@ -1466,6 +1466,9 @@ pub(super) async fn spawn_browser(
                     // Attach mode: the browser belongs to whoever started
                     // it. Drop our own connection (the reader task ends and
                     // marks us disconnected); the next tool call re-attaches.
+                    // The send is also the lifetime anchor: dropping this
+                    // clone would close the channel the moment spawn_browser
+                    // returns, and the attach arm would be dead on arrival.
                     let _ = ws_close_tx.send(());
                 }
                 break;
@@ -1544,15 +1547,12 @@ async fn attach_ws_url(endpoint: &str) -> Result<String, String> {
         .map(|(origin, _)| format!("{origin}/json/list"))
         .unwrap_or_else(|| base.clone());
     // DevTools endpoints live on loopback; a proxy env var (HTTP(S)_PROXY)
-    // must never intercept them — the same rule wait_for_devtools enforces
-    // for the browsers shirabe starts itself.
-    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
-    if let Some(ref p) = crate::detect_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(p) {
-            client_builder = client_builder.proxy(proxy).no_proxy();
-        }
-    }
-    let client = client_builder
+    // must never intercept them — no_proxy() disables every proxy
+    // source, so the request reaches the endpoint exactly as written, which
+    // is also why --connect targets beyond a proxy are out of scope here.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
         .build()
         .map_err(|e| format!("http client: {e}"))?;
     let body = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1564,13 +1564,19 @@ async fn attach_ws_url(endpoint: &str) -> Result<String, String> {
     .map_err(|e: reqwest::Error| format!("connect: {list_url} failed: {e}"))?;
     let targets: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("connect: {list_url} is not JSON: {e}"))?;
+    pick_page_target(&targets, &list_url)
+}
+
+/// The page a run reuses: the first `type=page` target that carries a
+/// WebSocket URL. Non-page targets and socketless pages are skipped, so a
+/// browser_ui entry or a socketless page in front never wins.
+fn pick_page_target(targets: &serde_json::Value, list_url: &str) -> Result<String, String> {
     targets
         .as_array()
         .and_then(|list| {
             list.iter()
-                .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                .and_then(|t| t.get("webSocketDebuggerUrl"))
-                .and_then(|v| v.as_str())
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                .find_map(|t| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()))
                 .map(|s| s.to_string())
         })
         .ok_or_else(|| format!("connect: {list_url} lists no page to reuse"))
@@ -4497,20 +4503,13 @@ mod tests {
         }
     }
 
-    /// No clock ends a build. A timeout here returned Err while the GTK thread
-    /// kept building, and the tab lease in spawn_wry went with the Err: a
-    /// webview came up with no slot, and the waiting call got a 503 about a
-    /// bound instead of still starting (rounds 26-29). The blocking waits in
-    /// wry_backend end when the thread answers or dies. MUT:build-timeout --
-    /// put a `recv_timeout` (or a `timeout(` around the attempt) back, and
-    /// this fails: the suite's own boots are too quick to reach any bound,
-    /// so this is the one witness the fix has.
     /// The attach resolution: endpoint forms, page choice, and the refusal
     /// cases. These are the pure halves of attach_ws_url; the proxy-free
     /// client is the same construction wait_for_devtools already pins.
     ///
-    /// MUT:attach-empty-endpoint-accepted — dropping the empty check reds
-    /// the first case.
+    /// MUT:attach-empty-endpoint-accepted -- dropping the empty check makes
+    /// the empty endpoint fall through to the host check; the refusal case
+    /// below is the one witness.
     #[test]
     fn attach_endpoint_forms_resolve_and_refuse() {
         // bare host:port, full URL, trailing json/version: same list URL.
@@ -4559,6 +4558,14 @@ mod tests {
         assert_eq!(picked, "ws://p1");
     }
 
+    /// No clock ends a build. A timeout here returned Err while the GTK thread
+    /// kept building, and the tab lease in spawn_wry went with the Err: a
+    /// webview came up with no slot, and the waiting call got a 503 about a
+    /// bound instead of still starting (rounds 26-29). The blocking waits in
+    /// wry_backend end when the thread answers or dies. MUT:build-timeout --
+    /// put a `recv_timeout` (or a `timeout(` around the attempt) back, and
+    /// this fails: the suite's own boots are too quick to reach any bound,
+    /// so this is the one witness the fix has.
     #[test]
     fn no_clock_ends_a_build() {
         // A name list cannot be complete, and this one is at its limit: six
