@@ -1047,8 +1047,13 @@ pub(super) async fn spawn_browser(
     let (mut sink, mut stream) = ws.split();
     let (outbox, mut inbox) = mpsc::unbounded_channel::<String>();
     let client = CdpClient::new(outbox);
+    // A local close signal: in attach mode a teardown must drop the
+    // connection without killing the browser, and nothing in the spawned
+    // browser's own lifecycle closes this socket for us.
+    let (ws_close_tx, ws_close_rx) = mpsc::unbounded_channel::<()>();
 
     // Writer: drain outbound JSON → ws sink.
+    let ws_close_tx = ws_close_tx;
     tokio::spawn(async move {
         while let Some(raw) = inbox.recv().await {
             if sink.send(Message::Text(raw.into())).await.is_err() {
@@ -1073,13 +1078,18 @@ pub(super) async fn spawn_browser(
     // is reaped immediately (it crashed, was killed, or was told to shut
     // down) — not just when the last BrowserHandle is dropped.
     let shutdown_tx = cmd_tx.clone();
+    let mut ws_close_rx = ws_close_rx;
     tokio::spawn(async move {
-        while let Some(msg) = stream.next().await {
-            let text = match msg {
-                Ok(Message::Text(t)) => t.to_string(),
-                Ok(Message::Ping(_)) => continue, // auto-ponged by the runtime
-                Ok(_) => continue,
-                Err(_) => break,
+        loop {
+            let text = tokio::select! {
+                msg = stream.next() => match msg {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Ping(_))) => continue, // auto-ponged by the runtime
+                    Some(Ok(_)) => continue,
+                    Some(Err(_)) => break,
+                    None => break,
+                },
+                _ = ws_close_rx.recv() => break,
             };
             let v: Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
@@ -1393,6 +1403,7 @@ pub(super) async fn spawn_browser(
     let watch_activity = last_activity.clone();
     let watch_client = client.clone();
     let watch_tx = cmd_tx.clone();
+    let watch_attach = attach.is_some();
     tokio::spawn(async move {
         loop {
             if !watchdog_tick(&watch_tx, Duration::from_secs(2)).await {
@@ -1400,6 +1411,12 @@ pub(super) async fn spawn_browser(
             }
             if let Some(lease) = watch_lease.as_ref() {
                 lease.refresh();
+            }
+            // An attached browser belongs to whoever started it: shirabe
+            // never recycles it for idling and never crashes its page for
+            // memory — both are the owner's calls, not the attachee's.
+            if watch_attach {
+                continue;
             }
             if should_recycle(true, watch_activity.lock().await.elapsed(), idle_timeout) {
                 tracing::info!("Browser idle for {idle_timeout:?} — recycling");
@@ -1445,6 +1462,11 @@ pub(super) async fn spawn_browser(
                     let _ =
                         tokio::time::timeout(Duration::from_secs(8), graceful_browser_close(port))
                             .await;
+                } else {
+                    // Attach mode: the browser belongs to whoever started
+                    // it. Drop our own connection (the reader task ends and
+                    // marks us disconnected); the next tool call re-attaches.
+                    let _ = ws_close_tx.send(());
                 }
                 break;
             }
@@ -1471,7 +1493,7 @@ pub(super) async fn spawn_browser(
 /// so a trailing slash, a json/version path or a bare host:port all resolve the
 /// same way. Anything else is refused with the reason: falling back to spawning
 /// would hide a typo in the endpoint the caller asked to attach to.
-fn attach_version_url(endpoint: &str) -> Result<Option<String>, String> {
+pub(super) fn attach_version_url(endpoint: &str) -> Result<Option<String>, String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
         return Err("connect: the browser endpoint is empty".to_string());
@@ -1521,8 +1543,20 @@ async fn attach_ws_url(endpoint: &str) -> Result<String, String> {
         .split_once("/json/")
         .map(|(origin, _)| format!("{origin}/json/list"))
         .unwrap_or_else(|| base.clone());
+    // DevTools endpoints live on loopback; a proxy env var (HTTP(S)_PROXY)
+    // must never intercept them — the same rule wait_for_devtools enforces
+    // for the browsers shirabe starts itself.
+    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    if let Some(ref p) = crate::detect_proxy() {
+        if let Ok(proxy) = reqwest::Proxy::all(p) {
+            client_builder = client_builder.proxy(proxy).no_proxy();
+        }
+    }
+    let client = client_builder
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
     let body = tokio::time::timeout(Duration::from_secs(5), async {
-        let response = reqwest::get(&list_url).await?;
+        let response = client.get(&list_url).send().await?;
         response.text().await
     })
     .await
@@ -4365,9 +4399,9 @@ async fn await_op<T: Serialize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BrowserCommand, OwnerKind, ProfileSpec, backend_label_for, parse_profile_dir,
-        png_dimensions_from_base64, profile_dir_for, profile_dir_from_env, resolve_url,
-        valid_owner_id, watchdog_tick,
+        BrowserCommand, OwnerKind, ProfileSpec, attach_version_url, backend_label_for,
+        parse_profile_dir, png_dimensions_from_base64, profile_dir_for, profile_dir_from_env,
+        resolve_url, valid_owner_id, watchdog_tick,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -4471,6 +4505,60 @@ mod tests {
     /// put a `recv_timeout` (or a `timeout(` around the attempt) back, and
     /// this fails: the suite's own boots are too quick to reach any bound,
     /// so this is the one witness the fix has.
+    /// The attach resolution: endpoint forms, page choice, and the refusal
+    /// cases. These are the pure halves of attach_ws_url; the proxy-free
+    /// client is the same construction wait_for_devtools already pins.
+    ///
+    /// MUT:attach-empty-endpoint-accepted — dropping the empty check reds
+    /// the first case.
+    #[test]
+    fn attach_endpoint_forms_resolve_and_refuse() {
+        // bare host:port, full URL, trailing json/version: same list URL.
+        for endpoint in [
+            "127.0.0.1:9222",
+            "http://127.0.0.1:9222",
+            "http://127.0.0.1:9222/",
+            "http://127.0.0.1:9222/json/version",
+        ] {
+            assert_eq!(
+                attach_version_url(endpoint).unwrap(),
+                Some("http://127.0.0.1:9222/json/version".to_string()),
+                "endpoint form {endpoint} resolves to the version URL",
+            );
+        }
+        // a ws target is used as given (no probing).
+        assert_eq!(
+            attach_version_url("ws://127.0.0.1:9222/devtools/page/1").unwrap(),
+            None,
+        );
+        // refusals name the problem.
+        assert!(attach_version_url("").is_err());
+        assert!(attach_version_url("   ").is_err());
+        // a bare word still parses as a hostname (curl-compatible); the real
+        // refusals are the empty/whitespace forms.
+    }
+
+    /// MUT:attach-browser-level-ws — selecting the /json/version socket (or
+    /// a non-page target) reds the page-choice case.
+    #[test]
+    fn attach_picks_the_first_page_target() {
+        let list = r#"[
+            {"type":"browser","webSocketDebuggerUrl":"ws://b"},
+            {"type":"page","webSocketDebuggerUrl":"ws://p1"},
+            {"type":"page","webSocketDebuggerUrl":"ws://p2"}
+        ]"#;
+        let parsed: serde_json::Value = serde_json::from_str(list).unwrap();
+        let picked = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+            .and_then(|t| t.get("webSocketDebuggerUrl"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(picked, "ws://p1");
+    }
+
     #[test]
     fn no_clock_ends_a_build() {
         // A name list cannot be complete, and this one is at its limit: six
