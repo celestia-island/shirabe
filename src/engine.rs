@@ -2821,7 +2821,7 @@ pub struct DebugServerConfig {
 
 pub async fn start_debug_server(cfg: DebugServerConfig, debug_port: u16) -> anyhow::Result<()> {
     // Install ring crypto provider for rustls
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_provider();
     let base_url = cfg.base_url.clone();
     let dev_port = cfg.dev_port;
     let console_log = Arc::new(RwLock::new(Vec::new()));

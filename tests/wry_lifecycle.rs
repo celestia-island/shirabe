@@ -86,7 +86,7 @@ fn canned(responses: Vec<(u16, &'static str)>) -> u16 {
 /// the second half runs into its deadline instead of returning at once.
 #[test]
 fn post_counted_counts_the_tolds_and_stops_at_anything_else() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let rt = tokio::runtime::Runtime::new().expect("a runtime");
     rt.block_on(async {
         const TOLD: &str = r#"{"ok":false,"error":"the browser is still starting (waited 20 s); call again shortly"}"#;
@@ -176,7 +176,7 @@ async fn post_once(port: u16, path: &str, body: Value) -> Value {
 
 /// Start a debug server on `port` in a background task and wait for /health.
 async fn serve(port: u16) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     tokio::spawn(async move {
         let cfg = shirabe::DebugServerConfig {
             base_url: "about:blank".to_string(),
@@ -314,7 +314,7 @@ async fn wait_connected(port: u16) {
 async fn tab_lease_stays_refreshed_while_the_webview_lives() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let port = free_port();
     serve(port).await;
     wait_connected(port).await;
@@ -346,7 +346,7 @@ async fn tab_lease_stays_refreshed_while_the_webview_lives() {
 async fn close_and_restart_both_hand_back_a_working_browser() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let port = free_port();
     serve(port).await;
     wait_connected(port).await;
@@ -427,7 +427,7 @@ async fn close_and_restart_both_hand_back_a_working_browser() {
 async fn closing_a_browser_frees_its_tab_slot_for_good() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let port = free_port();
     serve(port).await;
     wait_connected(port).await;
@@ -459,7 +459,7 @@ async fn closing_a_browser_frees_its_tab_slot_for_good() {
 async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     // Restored when the scope ends however it ends: a test that panicked with
     // the variable still set recycled every later browser in the binary after
     // one idle second.
@@ -561,7 +561,7 @@ async fn an_idle_recycled_browser_is_rebuilt_by_the_next_call() {
 async fn calls_during_boot_wait_for_one_browser() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let port = free_port();
     // /health answers before the browser is up; the calls below land in
     // that window.
@@ -704,7 +704,7 @@ async fn calls_during_boot_wait_for_one_browser() {
 async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -789,7 +789,7 @@ async fn a_call_during_a_boot_is_told_so_instead_of_stalling() {
 async fn a_successful_restart_puts_the_engine_label_back() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -863,7 +863,7 @@ async fn a_successful_restart_puts_the_engine_label_back() {
 async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -968,7 +968,7 @@ async fn close_and_restart_during_a_boot_are_answered_within_the_wait() {
 async fn a_refused_restart_under_a_burst_is_named_by_every_answer() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(String, Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1047,7 +1047,7 @@ async fn a_refused_restart_under_a_burst_is_named_by_every_answer() {
 async fn a_refused_profile_under_a_burst_is_named_by_every_answer() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(String, Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1116,7 +1116,7 @@ async fn a_refused_profile_under_a_burst_is_named_by_every_answer() {
 async fn a_failed_boot_is_named_by_every_later_call() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(String, Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -1229,7 +1229,7 @@ async fn a_failed_boot_is_named_by_every_later_call() {
 async fn the_starting_flag_rises_while_a_boot_is_under_way() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     let port = free_port();
     serve(port).await;
     // The first call starts the boot; the flag is read from then on.
@@ -1283,7 +1283,7 @@ async fn the_starting_flag_rises_while_a_boot_is_under_way() {
 async fn an_accepted_profile_directory_is_the_one_the_browser_uses() {
     isolate_lease();
     teardown_webview().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     struct Restore(String, Option<std::ffi::OsString>);
     impl Drop for Restore {
         fn drop(&mut self) {

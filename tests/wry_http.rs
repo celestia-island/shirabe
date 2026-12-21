@@ -106,7 +106,7 @@ async fn debug_api_drives_a_real_webview() {
     isolate_lease();
     // shirabe builds reqwest with rustls-no-provider (see src/main.rs), so the
     // test client has to install a provider exactly like the binary does.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
 
     tokio::spawn(async {
         let cfg = shirabe::DebugServerConfig {

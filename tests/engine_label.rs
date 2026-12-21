@@ -8,7 +8,7 @@
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_boot_is_reported_as_none() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    shirabe::tls::install_ring_provider();
     // SAFETY: set before the server starts and never touched again; no other
     // test in this binary reads these while it runs (the harness runs the
     // tests in a file one at a time unless told otherwise, and this is the
